@@ -318,11 +318,16 @@ fn a_remove_whose_outcome_is_unknown_names_the_command_to_repeat() {
     assert_eq!(remove_command(&["leave".into()]), None);
 }
 
+// The node's config (MURMUR_CONFIG, else murmur.toml); with MURMUR_TABLES, the application's tables from that file and
+// the node and mesh from this one (Config::from_parts).
 async fn config() -> Result<Config> {
-    Config::from_toml(
-        &fs::read_to_string(env::var("MURMUR_CONFIG").unwrap_or_else(|_| "murmur.toml".into()))
-            .await?,
-    )
+    let node =
+        fs::read_to_string(env::var("MURMUR_CONFIG").unwrap_or_else(|_| "murmur.toml".into()))
+            .await?;
+    match env::var("MURMUR_TABLES") {
+        Ok(tables) => Config::from_parts(&fs::read_to_string(tables).await?, &node),
+        Err(_) => Config::from_toml(&node),
+    }
 }
 
 // murmur operator-key new FILE | public FILE

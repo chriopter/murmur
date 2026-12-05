@@ -208,9 +208,24 @@ impl TryFrom<RawConfig> for Config {
     // `[tables]`: `default = "synced"` (or "local") and one entry per table, as a section (`[tables.x]`) or inline
     // (`x = { type = "stray" }`). A table named `default` is still a table: only a string there is the default.
     fn try_from(raw: RawConfig) -> Result<Self> {
+        let (tables, table_default) = parse_tables(raw.tables)?;
+        Ok(Self {
+            node: raw.node,
+            cluster: raw.cluster,
+            tables,
+            table_default,
+            registered: BTreeMap::new(),
+            #[cfg(test)]
+            full_repair_every: None,
+        })
+    }
+}
+type Tables = (BTreeMap<String, Table>, Option<TableDefault>);
+fn parse_tables(raw: BTreeMap<String, toml::Value>) -> Result<Tables> {
+    {
         let mut tables = BTreeMap::new();
         let mut table_default = None;
-        for (name, value) in raw.tables {
+        for (name, value) in raw {
             if name == "default"
                 && let toml::Value::String(kind) = &value
             {
@@ -238,18 +253,140 @@ impl TryFrom<RawConfig> for Config {
             })?;
             tables.insert(name, table);
         }
-        Ok(Self {
+        Ok((tables, table_default))
+    }
+}
+/// The application's part of a config (`Config::from_parts`): its tables, and the redundancy it recommends. Nothing
+/// of a node or a mesh.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppPart {
+    #[serde(default)]
+    redundancy: Option<usize>,
+    #[serde(default)]
+    tables: BTreeMap<String, toml::Value>,
+}
+/// An operator's entry for one of the application's tables (`Config::from_parts`): its parity; a type only as the
+/// application's (a node's config of before lists every table).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Override {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    parity: Option<Parity>,
+    schema: Option<String>,
+}
+fn kind_name(t: &Table) -> &'static str {
+    match t {
+        Table::Synced {} => "synced",
+        Table::Stray { .. } => "stray",
+        Table::Local {} => "local",
+    }
+}
+impl Config {
+    /// A config from two parts: the application's tables (`app`: `[tables]`, `default` and the exceptions, and the
+    /// `redundancy` it recommends), which ship with it, and the operator's node and mesh (`node`: `[node]`,
+    /// `[cluster]`, and in `[tables]` only the parity of the application's stray tables, `name = { parity = { ... }
+    /// }`). The operator's `redundancy` or `voters` win over the application's redundancy. Refused: an entry for a
+    /// table the application does not list as stray that sets parity (or a schema), one that gives a table another
+    /// type than the application's, and another `default`. An entry that names a table with the type it has is
+    /// taken as it is (a node's config of before lists every table).
+    pub fn from_parts(app: &str, node: &str) -> Result<Self> {
+        let app: AppPart =
+            toml::from_str(app).map_err(|e| err(format!("the application's tables: {e}")))?;
+        let (mut tables, table_default) = parse_tables(app.tables)?;
+        let raw: RawConfig = toml::from_str(node).map_err(err)?;
+        let mut cluster = raw.cluster;
+        if cluster.redundancy.is_none() && cluster.voters == 0 {
+            cluster.redundancy = app.redundancy;
+        }
+        // What an override of one field starts from where the application gives no parity: the one redundancy
+        // derives (as `resolve` would), so that a node count set keeps the zones.
+        let derived = (cluster.voters == 0
+            || cluster.redundancy.is_some()
+            || table_default.is_some())
+        .then(|| {
+            let n = cluster.redundancy.unwrap_or(if cluster.voters == 0 {
+                3
+            } else {
+                cluster.voters
+            });
+            Self::copies(n.max(1))
+        });
+        for (name, value) in raw.tables {
+            if name == "default"
+                && let toml::Value::String(kind) = &value
+            {
+                let app_default = table_default.map(|d| match d {
+                    TableDefault::Synced => "synced",
+                    TableDefault::Local => "local",
+                });
+                if app_default != Some(kind.as_str()) {
+                    return Err(err(format!(
+                        "tables.default = {kind:?}: what a table not listed is, is the application's ({})",
+                        app_default.unwrap_or("not set")
+                    )));
+                }
+                continue;
+            }
+            let o = Override::deserialize(value)
+                .map_err(|e: toml::de::Error| err(format!("tables.{name}: {}", e.message())))?;
+            let current = tables
+                .get(&name)
+                .map(kind_name)
+                .or(table_default.map(|d| match d {
+                    TableDefault::Synced => "synced",
+                    TableDefault::Local => "local",
+                }));
+            if let Some(kind) = &o.kind
+                && Some(kind.as_str()) != current
+            {
+                return Err(err(format!(
+                    "tables.{name} = {{ type = {kind:?} }}: {}; a table's type is the application's",
+                    match current {
+                        Some(c) => format!("the application's is {c}"),
+                        None => "the application has no such table".into(),
+                    }
+                )));
+            }
+            if o.parity.is_none() && o.schema.is_none() {
+                continue;
+            }
+            let Some(Table::Stray { parity, schema }) = tables.get_mut(&name) else {
+                return Err(err(format!(
+                    "tables.{name}: parity is set for the application's stray tables only, and {name} is {}",
+                    match current {
+                        Some(c) => format!("{c} there"),
+                        None => "not one of its tables".into(),
+                    }
+                )));
+            };
+            if let Some(p) = o.parity {
+                let base = parity.get_or_insert(Parity {
+                    nodes: derived,
+                    zones: derived,
+                    share: None,
+                });
+                base.nodes = p.nodes.or(base.nodes);
+                base.zones = p.zones.or(base.zones);
+                base.share = p.share.or(base.share);
+            }
+            if o.schema.is_some() {
+                *schema = o.schema;
+            }
+        }
+        let mut cfg = Self {
             node: raw.node,
-            cluster: raw.cluster,
+            cluster,
             tables,
             table_default,
             registered: BTreeMap::new(),
             #[cfg(test)]
             full_repair_every: None,
-        })
+        };
+        cfg.resolve()?;
+        Ok(cfg)
     }
-}
-impl Config {
     pub fn from_toml(input: &str) -> Result<Self> {
         let cfg: Self = toml::from_str(input).map_err(|e: toml::de::Error| {
             for (old, new) in [("min_nodes", "nodes"), ("min_zones", "zones")] {
@@ -706,4 +843,89 @@ fn the_application_registers_a_stray_schema_and_it_replaces_the_configs() {
         let e = c.stray_schema(table, sql).unwrap_err().to_string();
         assert!(e.contains("is not a stray table here"), "{table}: {e}");
     }
+}
+
+#[test]
+fn the_applications_tables_and_the_operators_node_make_one_config() {
+    let app = "redundancy = 3\n[tables]\ndefault = \"synced\"\nmail = { type = \"stray\" }\nfile = { type = \"stray\" }\nclock = { type = \"local\" }\n";
+    let example = include_str!("../murmur.example.toml");
+    // The operator's node and mesh, without voters: the application's redundancy (3) holds.
+    let node = example[..example.find("[tables.").unwrap()].replace("voters = 5", "");
+    let parity = |c: &Config, t: &str| match c.table(t) {
+        Table::Stray {
+            parity: Some(p), ..
+        } => (p.nodes.map(|n| n.get()), p.zones.map(|n| n.get())),
+        _ => (None, None),
+    };
+    let c = Config::from_parts(app, &node).unwrap();
+    assert_eq!(c.cluster.voters, 3);
+    assert_eq!(
+        (parity(&c, "mail"), parity(&c, "file")),
+        ((Some(2), Some(2)), (Some(2), Some(2)))
+    );
+    assert!(
+        matches!(c.table("account"), Table::Synced {})
+            && matches!(c.table("clock"), Table::Local {})
+    );
+    // The operator's redundancy and one table's parity over the application's.
+    let c = Config::from_parts(
+        app,
+        &format!(
+            "{}\n[tables]\nfile = {{ parity = {{ nodes = 4 }} }}",
+            node.replace("[cluster]", "[cluster]\nredundancy = 5")
+        ),
+    )
+    .unwrap();
+    assert_eq!(c.cluster.voters, 5);
+    assert_eq!(
+        (parity(&c, "mail"), parity(&c, "file")),
+        ((Some(3), Some(3)), (Some(4), Some(3)))
+    );
+    // A node's config of before: voters, every table listed with the type it has, the stray ones' parity.
+    let before = format!(
+        "{}\n[tables.account]\ntype = \"synced\"\n[tables.mail]\ntype = \"stray\"\nparity.nodes = 2\nparity.zones = 2\n[tables.clock]\ntype = \"local\"\n",
+        node.replace("[cluster]", "[cluster]\nvoters = 3")
+    );
+    let b = Config::from_parts(app, &before).unwrap();
+    assert_eq!(
+        (b.cluster.voters, parity(&b, "mail"), parity(&b, "file")),
+        (3, (Some(2), Some(2)), (Some(2), Some(2)))
+    );
+    // Refused: a type changed, parity for a table that is no stray one (or unknown), another default.
+    for (tables, says) in [
+        (
+            "mail = { type = \"local\" }",
+            "the application's is stray; a table's type is the application's",
+        ),
+        (
+            "account = { type = \"local\" }",
+            "the application's is synced",
+        ),
+        ("clock = { parity = { nodes = 2 } }", "is local there"),
+        ("account = { parity = { nodes = 2 } }", "is synced there"),
+        ("default = \"local\"", "is the application's (synced)"),
+        (
+            "mail = { parity = { nodes = 1 } }",
+            "keeps fewer copies or zones than cluster.redundancy = 3",
+        ),
+        (
+            "mail = { kind = \"stray\" }",
+            "tables.mail: unknown field `kind`",
+        ),
+    ] {
+        let e = Config::from_parts(app, &format!("{node}\n[tables]\n{tables}"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(says), "{tables}: {e}");
+    }
+    let no_default = "[tables]\nmail = { type = \"stray\" }\n";
+    let e = Config::from_parts(
+        no_default,
+        &format!("{node}\n[tables]\nnope = {{ parity = {{ nodes = 2 }} }}"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("not one of its tables"), "{e}");
+    // Nothing of a node in the application's part.
+    assert!(Config::from_parts(&format!("{app}\n[cluster]\nvoters = 3"), &node).is_err());
 }
