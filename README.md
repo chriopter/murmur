@@ -137,7 +137,7 @@ type = "stray"
 type = "local"
 ```
 
-Or only what is not synced, one line each; the stray schemas come from the app (`Config::stray_schema`):
+Or in two files: the app's tables, shipped with it (one line each for what is not synced; the stray schemas from the app, `Config::stray_schema`), and the operator's node and mesh with only the parity it changes; `Config::from_parts(tables, node)` (`murmur`: `MURMUR_TABLES=tables.toml`). In one file:
 
 ```toml
 [cluster]
