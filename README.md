@@ -184,6 +184,7 @@ murmur node-key new    # on a new server: its key, prints the key id
 murmur authorize --operator-key op.key --node-pub <key id> --name fra-2 --via fra-1.example.net:7400=<key id of fra-1> --out fra-2.auth
 murmur join fra-2.auth # on the new server, with an empty data dir
 murmur leave           # leaving the mesh for good: hands over leadership and its copies (not for a restart)
+murmur leader-handoff  # this node, if it leads, hands leadership to the nearest caught-up voter (also on SIGTERM, within 3 s)
 murmur members         # id, generation, name, zone, live, retired, role, voter, markers of every member
 murmur grant fra-9.auth # a member's role and markers, from an authorization without --via (murmur authorize ... --role learner)
 murmur remove <id> <generation>  # retire a dead node: that admission of it only
@@ -407,6 +408,7 @@ node.read_barrier().await?; // every synced write confirmed before is visible to
 node.members();       // every node: id, name, zone, live, generation, retired (a leave or remove not ended), role, voter, markers
 node.apply_grant(&authorization).await?; // a member's role and markers, from an operator authorization issued later
 node.tables()?;       // every table: synced, stray or local, as listed, by default or as found; where it lives; what does not fit
+node.hand_off_leadership(murmur::HANDOFF_ON_STOP).await?; // before a planned stop: Some(new leader), None if not the leader
 node.leave().await?;  // hand over and stop
 node.fault();         // Some(PermissionDenied) once it stopped on its own: an older copy, or removed and handed over
 murmur::WIRE_VERSION; // what nodes say to each other: builds of the same wire version run together, node by node
