@@ -5,7 +5,7 @@ version = "0.4.0"
 edition = "2024"
 
 [dependencies]
-tokio = {version="1", features=["rt-multi-thread","macros","net","time","sync","fs","io-util"]}
+tokio = {version="1", features=["rt-multi-thread","macros","net","time","sync","fs","io-util","signal"]}
 tokio-stream = {version="0.1", features=["net"]}
 tonic = {version="0.14", features=["tls-aws-lc","tls-connect-info"]}
 tonic-prost = "0.14"

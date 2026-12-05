@@ -116,11 +116,14 @@ pub(crate) enum CopyAck {
     Released,
     Stored,
 }
+/// What a member answers for a handed-over row it released on purpose (`forget_local`): it keeps no copy. Its text
+/// is what members of every version send, so a handover tells it apart from a member that could not store the row.
+pub(crate) const RELEASED_HERE: &str = "row intentionally released here";
 impl CopyAck {
     pub fn require_stored(self) -> Result<()> {
         match self {
             Self::Stored => Ok(()),
-            Self::Released => Err(err("row intentionally released here")),
+            Self::Released => Err(err(RELEASED_HERE)),
         }
     }
 }
@@ -217,6 +220,8 @@ impl Target {
             CREATE TABLE IF NOT EXISTS __murm_handover(id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, failed INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_handover_left(slot INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS __murm_leave(id INTEGER PRIMARY KEY, slot INTEGER NOT NULL);
+            -- Rows this node's application released (forget_local) while it handed over: kept until handed.
+            CREATE TABLE IF NOT EXISTS __murm_release_wanted(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS __murm_clock_jump(at INTEGER NOT NULL, jump INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_return_closed(peer INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(peer, at)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS __murm_contact(peer INTEGER PRIMARY KEY, last INTEGER NOT NULL, clear INTEGER NOT NULL, gone INTEGER);
@@ -959,6 +964,14 @@ impl Target {
             Ok(None)
         }
     }
+    /// Whether this node's application released the row while it handed over (`forget_local`, noted).
+    pub fn release_wanted(&self, id: &str) -> Result<bool> {
+        self.db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM __murm_release_wanted WHERE id=?)")
+            .map_err(err)?
+            .query_row([id], |r| r.get(0))
+            .map_err(err)
+    }
     pub fn released(&self, id: &str) -> Result<bool> {
         self.db
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM __murm_released WHERE id=?)")
@@ -1421,6 +1434,16 @@ impl Target {
         release: bool,
         expected: Option<(i64, Lane, Option<String>)>,
     ) -> Result<()> {
+        // While this node hands over, its application's release is noted first, whatever holds the copy back: the
+        // handover counts it (a row every member released is done everywhere).
+        if release && self.draining {
+            self.db
+                .execute(
+                    "INSERT OR IGNORE INTO __murm_release_wanted VALUES(?)",
+                    [id],
+                )
+                .map_err(err)?;
+        }
         let tx = self.db.unchecked_transaction().map_err(err)?;
         if let Some((slot,lane,known)) = expected
             && !tx.prepare_cached("SELECT 1 FROM spread JOIN records USING(slot) WHERE slot=? AND lane=? AND known_holders IS ? AND id=? AND deleted IS ?").map_err(err)?.exists(params![slot,lane as i64,known,id,deleted]).map_err(err)? {
@@ -1496,6 +1519,27 @@ impl Target {
     }
     /// A leave handed over up to `slot`, each row to a member that keeps it. Kept apart from a removed node's
     /// handover: a member that kept a row may be revoked later, and a removed node offers everything again.
+    /// How far a leave (a drain) handed over: every row up to this slot is kept by a member.
+    pub fn leave_slot(&self) -> Result<i64> {
+        self.db
+            .query_row(
+                "SELECT coalesce((SELECT slot FROM __murm_leave WHERE id=1),0)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(err)
+    }
+    /// The rows (tombstones too) a leave has still to hand over.
+    pub fn left_to_drain(&self) -> Result<u64> {
+        self.db
+            .query_row(
+                "SELECT count(*) FROM records WHERE slot>coalesce((SELECT slot FROM __murm_leave WHERE id=1),0)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as u64)
+            .map_err(err)
+    }
     pub fn set_leave(&self, slot: i64) -> Result<()> {
         self.db
             .execute("REPLACE INTO __murm_leave VALUES(1,?)", [slot])

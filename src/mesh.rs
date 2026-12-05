@@ -626,6 +626,8 @@ impl Link {
             "append" => Duration::from_secs(2),
             "offer" => Duration::from_secs(30),
             "send_missing" => Duration::from_secs(20),
+            // A remove waits for its member's drain, which reports progress or stops short on its own.
+            "remove" | "drain" => Duration::from_secs(1800),
             _ => CALL_DEADLINE,
         };
         req.set_timeout(deadline);

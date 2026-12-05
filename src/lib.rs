@@ -23,8 +23,8 @@ pub use config::{
 };
 pub use mesh::WIRE_VERSION;
 pub use node::{
-    Member, Node, SERVING_BEHIND, STALE_AFTER, SeatMap, Serving, StrayQueryResult, SyncProgress,
-    TableReport,
+    HANDOFF_ON_STOP, Member, Node, SERVING_BEHIND, STALE_AFTER, SeatMap, Serving, StrayQueryResult,
+    SyncProgress, TableReport,
 };
 pub use rusqlite::types::Value;
 pub use stray::Row;

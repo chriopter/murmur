@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
                 _ => return Err(std::io::Error::other("expected node-key new | public")),
             }
         }
-        Some("leave" | "remove" | "members" | "status" | "grant") => {
+        Some("leave" | "remove" | "members" | "status" | "grant" | "leader-handoff") => {
             // A grant sends the authorization itself, not the name of its file: the node's working directory is not
             // this one's.
             let args = match args.as_slice() {
@@ -99,8 +99,17 @@ async fn main() -> Result<()> {
                 }
             };
             let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&path).await?);
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             loop {
-                let socket = match listener.accept().await {
+                let accepted = tokio::select! {
+                    accepted = listener.accept() => accepted,
+                    // Stopped on purpose (systemctl stop or restart): a leader hands over first, within a bound,
+                    // so that the mesh writes on without an election.
+                    _ = term.recv() => break stop_on_purpose(&node).await,
+                    _ = tokio::signal::ctrl_c() => break stop_on_purpose(&node).await,
+                };
+                let socket = match accepted {
                     Ok((socket, _)) => socket,
                     Err(e) => {
                         tracing::warn!(%e,"admin accept failed");
@@ -126,6 +135,19 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// A stop on a signal: a leader hands leadership to another voter first (at most `HANDOFF_ON_STOP`), then the node
+// stops. A handoff that does not come about leaves the stop as before: the others elect.
+async fn stop_on_purpose(node: &Node) {
+    match node.hand_off_leadership(murmur::HANDOFF_ON_STOP).await {
+        Ok(Some(to)) => tracing::info!(to, "leadership handed over before the stop"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(%e, "stopping as the leader: the others elect"),
+    }
+    if let Err(e) = node.stop().await {
+        tracing::warn!(%e, "stop");
+    }
 }
 
 async fn admin(mut socket: UnixStream, node: &Node) -> Result<bool> {
@@ -154,6 +176,13 @@ async fn admin(mut socket: UnixStream, node: &Node) -> Result<bool> {
                 "remove takes the id and the generation of the member: murmur remove <id> <generation>, as murmur members lists them",
             )),
             [s] if s == "leave" => node.leave().await.map(|_| "ok".into()),
+            [s] if s == "leader-handoff" => node
+                .hand_off_leadership(murmur::HANDOFF_ON_STOP)
+                .await
+                .map(|to| match to {
+                    Some(to) => format!("leader now {to:x}"),
+                    None => "not the leader: nothing to hand over".into(),
+                }),
             [s, text] if s == "grant" => node
                 .apply_grant(&Authorization::from_text(text)?)
                 .await

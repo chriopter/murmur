@@ -36,6 +36,8 @@ use tokio::{
 };
 mod detector;
 mod dispatch;
+mod handoff;
+pub use handoff::HANDOFF_ON_STOP;
 #[cfg(test)]
 mod health;
 mod tables;
@@ -48,6 +50,9 @@ mod upgrade;
 pub(crate) use detector::Suspicion;
 
 const POINT_PROBES: usize = 8;
+/// A remove waits for its member's drain while rows still go; this long without one, it gives up.
+const DRAIN_STALL: Duration = Duration::from_secs(60);
+const DRAIN_POLL: Duration = Duration::from_millis(500);
 const FULL_REPAIR_INTERVAL: Duration = Duration::from_secs(3600);
 const REPAIR_BATCH_SIZE: usize = 256;
 // Keep wire pages large, but yield the SQLite writer between replica commits.
@@ -192,6 +197,8 @@ struct Inner {
     slow_local_write: std::sync::atomic::AtomicU64,
     membership_lock: tokio::sync::Mutex<()>,
     handoff_complete: tokio::sync::OnceCell<()>,
+    /// A drain asked for by a remove (`drain_left`): running, and why the last one stopped short.
+    draining: std::sync::Mutex<(bool, Option<String>)>,
     // Why it stopped on its own; set once.
     fault: std::sync::OnceLock<String>,
     // Read points: one round at a time; whoever arrives while one runs shares the next.
@@ -688,6 +695,7 @@ impl Node {
             repair_offers: Default::default(),
             copy_count: Default::default(),
             handoff_complete: Default::default(),
+            draining: Default::default(),
             fault: Default::default(),
             read_running: Mutex::new(false),
             read_finished: tokio::sync::watch::Sender::new(0),
@@ -2632,6 +2640,17 @@ impl Node {
     /// delete stands and reaches the holders from here. A release (`forget_local`) means this node keeps no copy:
     /// another member must. A conflict means no member can take it; any other failure, that another may.
     async fn handoff_copy(&self, record: Record) -> Result<Salvaged> {
+        #[cfg(test)]
+        {
+            let delay = rpc::HANDOFF_DELAY_MS
+                .lock()
+                .unwrap()
+                .get(&self.id())
+                .copied();
+            if let Some(ms) = delay {
+                sleep(Duration::from_millis(ms)).await;
+            }
+        }
         let live = record.deleted.is_none();
         Ok(match self.first_copy(record).await {
             Ok(()) => Salvaged::Taken,
@@ -3882,6 +3901,28 @@ impl Node {
             .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
             .await
     }
+    /// For a remove: the drain started (or going on) in the background; `None` once everything is handed over,
+    /// else the rows left and why the last try stopped short.
+    pub(super) async fn drain_left(&self, index: u64) -> Result<(Option<u64>, Option<String>)> {
+        self.wait_for_retirement(index).await?;
+        if self.0.handoff_complete.initialized() {
+            return Ok((None, None));
+        }
+        let start = {
+            let mut d = self.0.draining.lock().unwrap();
+            !std::mem::replace(&mut d.0, true)
+        };
+        if start {
+            let node = self.clone();
+            tokio::spawn(async move {
+                let done = node.handoff().await;
+                *node.0.draining.lock().unwrap() = (false, done.err().map(|e| e.to_string()));
+            });
+        }
+        let left = self.with_target(|t| t.left_to_drain()).await?;
+        let why = self.0.draining.lock().unwrap().1.clone();
+        Ok((Some(left), why))
+    }
     async fn handoff(&self) -> Result<()> {
         if !self.0.links.store.roster().is_retired(self.id()) {
             return Err(err("handoff requires a committed retirement"));
@@ -3913,7 +3954,8 @@ impl Node {
                 .map(|id| async move { self.0.links.get(id)?.call::<_, ()>("leaving", &()).await }),
         )
         .await;
-        let mut slot = 0;
+        // From where an earlier drain of this leave got to: the rows before are kept by a member already.
+        let mut slot = self.with_target(|t| t.leave_slot()).await?;
         let mut retried = None;
         loop {
             let s = slot;
@@ -3937,9 +3979,16 @@ impl Node {
             }
             let mut deleted_meanwhile = false;
             // A row or a delete is handed over only once a member keeps it: if no holder took it (each released
-            // the row on purpose, or failed to store it), the other members are asked in turn.
+            // the row on purpose, or failed to store it), the other members are asked in turn. A row that every
+            // member asked released on purpose, none failed to take, and this node's application released too
+            // (`forget_local` while it hands over: noted, the copy kept until here) is done everywhere: handed over.
             let mut kept = false;
-            let others: Vec<u64> = peers.iter().copied().filter(|p| !holders.contains(p)).collect();
+            let (mut released, mut declined) = (0, 0);
+            let others: Vec<u64> = peers
+                .iter()
+                .copied()
+                .filter(|p| !holders.contains(p))
+                .collect();
             for (i, id) in holders.iter().chain(&others).copied().enumerate() {
                 if i >= holders.len() && kept {
                     break;
@@ -3952,7 +4001,9 @@ impl Node {
                     .await
                 {
                     Ok(Salvaged::Taken) => kept = true,
+                    Ok(Salvaged::Elsewhere(e)) if e == crate::stray::RELEASED_HERE => released += 1,
                     Ok(Salvaged::Elsewhere(e)) => {
+                        declined += 1;
                         tracing::debug!(id, %e, "member keeps no copy of a handed-over row")
                     }
                     Ok(Salvaged::Refused(e)) => return Err(err(e)),
@@ -3971,7 +4022,12 @@ impl Node {
                 retried = Some(k);
                 continue;
             }
-            if !kept {
+            let id = record.row.id.clone();
+            let everywhere = !kept
+                && released > 0
+                && declined == 0
+                && self.with_target(move |t| t.release_wanted(&id)).await?;
+            if !kept && !everywhere {
                 return Err(not_connected(format!(
                     "no member keeps row {}: handoff is pending",
                     record.row.id
@@ -4940,6 +4996,43 @@ impl Node {
     }
 
     // Caller holds membership_lock across drain, revocation and any subsequent admission.
+    /// Has the retired member `id` hand over what it holds, and waits while it does: as long as the rows left go down
+    /// (said in the log as they do), without a deadline; refused once they have not for `DRAIN_STALL`, with how
+    /// many are left and why. A member of a version without progress is asked as before, in one call.
+    async fn drain_member(&self, id: u64, link: &Link, index: u64) -> Result<()> {
+        let mut best = (u64::MAX, Instant::now());
+        loop {
+            // The member is retired already: a lost answer is an unknown outcome (TimedOut), not "not run". The
+            // remove goes on from here when repeated.
+            let state = link
+                .call_once::<_, (Option<u64>, Option<String>)>("drain_left", &index)
+                .await;
+            match state {
+                Ok((None, _)) => return Ok(()),
+                Ok((Some(left), why)) => {
+                    if left < best.0 {
+                        if best.0 != u64::MAX {
+                            tracing::info!(member = id, left, "draining: rows still to hand over");
+                        }
+                        best = (left, Instant::now());
+                    } else if best.1.elapsed() >= DRAIN_STALL {
+                        return Err(not_connected(format!(
+                            "the member hands over nothing more ({left} rows left for {} s){}; remove it again \
+                             once that is fixed",
+                            DRAIN_STALL.as_secs(),
+                            why.map(|w| format!(": {w}")).unwrap_or_default()
+                        )));
+                    }
+                    sleep(DRAIN_POLL).await;
+                }
+                // A member of a version without drain_left: its drain in one call, as before.
+                Err(e) if e.to_string().contains("unknown method") => {
+                    return link.call_once::<_, ()>("drain", &index).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
     async fn remove_registered(&self, id: u64) -> Result<u64> {
         if id == self.id() {
             return Err(err("transfer leadership before removing this node"));
@@ -4949,9 +5042,7 @@ impl Node {
         // A reachable member can still own the only copy. Drain it before revocation.
         let link = self.0.links.get(id)?;
         match link.call::<_, ()>("ping", &()).await {
-            // The member is retired already: a lost answer of its drain is an unknown outcome (TimedOut), not
-            // "not run". The remove goes on from here when repeated.
-            Ok(()) => link.call_once::<_, ()>("drain", &index).await?,
+            Ok(()) => self.drain_member(id, &link, index).await?,
             Err(e) if is_transport_error(&e) => (),
             Err(e) => return Err(e),
         }
@@ -10480,5 +10571,422 @@ async fn a_parity_change_rolled_out_node_by_node_reaches_every_row_at_the_next_f
     }
     for n in &nodes {
         n.stop().await.unwrap();
+    }
+}
+
+// A removed member whose rows the remaining members hold already (every row on every member): its handover
+// takes them as handed over at once, and it ends; none waits for a member that "keeps" what it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_whose_rows_are_held_already_hands_over_at_once() {
+    let (_dir, leader, followers) =
+        wan_cluster_configured(&["a", "z"], "[tables.mail]\ntype='stray'\nparity.nodes=3").await;
+    let (a, z) = (&followers[0], &followers[1]);
+    let ids: Vec<String> = (0..40).map(|i| format!("held-{i}")).collect();
+    for id in &ids {
+        z.put_stray("mail", test_row(id), &["z"]).await.unwrap();
+    }
+    z.put_stray_reader("mail", test_row("held-file"), &[7u8; 10_000][..], &["z"])
+        .await
+        .unwrap();
+    let all = || {
+        ids.iter()
+            .chain([&"held-file".to_string()])
+            .all(|id| live_copies(&leader, id) == 1 && live_copies(a, id) == 1)
+    };
+    timeout(Duration::from_secs(20), async {
+        while !all() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the others hold every row before the removal");
+    remove_unheard(&leader, z, &leader).await;
+    let started = Instant::now();
+    let done = timeout(Duration::from_secs(20), async {
+        loop {
+            if z.with_target(|t| t.not_handed_over()).await.unwrap() == 0 && z.fault().is_some() {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let left = z.with_target(|t| t.not_handed_over()).await.unwrap();
+    eprintln!(
+        "handover: {left} left after {:?}, fault {:?}",
+        started.elapsed(),
+        z.fault()
+    );
+    assert!(done.is_ok(), "{left} rows not handed over: {:?}", z.fault());
+    assert!(all());
+    for n in [z, a, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+// A member that leaves while the others hold every row it has already (a table with columns, a file too): its
+// handover counts each as kept and ends; the leave completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_whose_rows_are_held_already_leaves_at_once() {
+    let mut cfg = test_config("[tables]\nnote = { type = \"stray\", parity = { nodes = 3 } }");
+    cfg.stray_schema(
+        "note",
+        "CREATE TABLE IF NOT EXISTS note(id TEXT PRIMARY KEY, body TEXT, at INTEGER)",
+    )
+    .unwrap();
+    let (_dir, leader, followers) = wan_cluster_of(&["a", "z"], cfg).await;
+    let (a, z) = (&followers[0], &followers[1]);
+    let row = |id: &str| Row {
+        id: id.into(),
+        value: format!("{{\"body\":\"{id}\",\"at\":7}}"),
+        blob: None,
+    };
+    let ids: Vec<String> = (0..40).map(|i| format!("held-{i}")).collect();
+    for id in &ids {
+        z.put_stray("note", row(id), &["z"]).await.unwrap();
+    }
+    z.put_stray_reader("note", row("held-file"), &[7u8; 10_000][..], &["z"])
+        .await
+        .unwrap();
+    let copies = |n: &Node, id: &str| -> i64 {
+        n.connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM stray.note WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let all = || {
+        ids.iter()
+            .map(String::as_str)
+            .chain(["held-file"])
+            .all(|id| copies(&leader, id) == 1 && copies(a, id) == 1)
+    };
+    timeout(Duration::from_secs(20), async {
+        while !all() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the others hold every row before the leave");
+    let started = Instant::now();
+    let left = timeout(Duration::from_secs(20), z.leave()).await;
+    eprintln!("leave: {left:?} after {:?}", started.elapsed());
+    assert!(matches!(left, Ok(Ok(()))), "{left:?}");
+    assert!(all());
+    for n in [a, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+// As the dev mesh of 5 Dec: two members in two zones, a table of two copies in two zones whose rows name both nodes,
+// some deleted, a file; every row on both. The remove of the live member hands over at once (the one left keeps
+// what it holds already) and completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_one_of_two_members_that_hold_the_same_rows_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg =
+        test_config("[tables]\nnote = { type = \"stray\", parity = { nodes = 2, zones = 2 } }");
+    cfg.stray_schema(
+        "note",
+        "CREATE TABLE IF NOT EXISTS note(id TEXT PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.data_dir = dir.path().join("one");
+    cfg.node.zone = "fsn".into();
+    cfg.cluster.voters = 3;
+    let one = Node::found(cfg.clone()).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while one.leader() != Some(one.id()) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cfg.node.id = "two".into();
+    cfg.node.zone = "fra".into();
+    cfg.node.data_dir = dir.path().join("two");
+    let two = Node::join(cfg.clone(), &authorize(&cfg, &one))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        while one
+            .0
+            .raft
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .membership()
+            .voter_ids()
+            .count()
+            != 2
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let row = |id: &str| Row {
+        id: id.into(),
+        value: format!("{{\"body\":\"{id}\"}}"),
+        blob: None,
+    };
+    let names = [one.0.peer.name.clone(), "two".to_string()];
+    let hints: Vec<&str> = names.iter().map(String::as_str).collect();
+    let ids: Vec<String> = (0..30).map(|i| format!("n-{i}")).collect();
+    for id in &ids {
+        two.put_stray("note", row(id), &hints).await.unwrap();
+    }
+    two.put_stray_reader("note", row("n-file"), &[7u8; 10_000][..], &hints)
+        .await
+        .unwrap();
+    let held = |n: &Node| -> i64 {
+        n.connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM stray.records WHERE id GLOB 'note*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    timeout(Duration::from_secs(20), async {
+        while held(&one) < 31 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("both hold every row");
+    for id in &ids[..5] {
+        two.delete_stray_on("note", id, &[one.id(), two.id()])
+            .await
+            .unwrap();
+    }
+    let tombs = |n: &Node| -> i64 {
+        n.connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM stray.records WHERE id GLOB 'note*' AND deleted IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    timeout(Duration::from_secs(20), async {
+        while tombs(&one) < 5 || tombs(&two) < 5 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("both hold the tombstones");
+    let started = Instant::now();
+    let generation = one
+        .members()
+        .into_iter()
+        .find(|m| m.id == two.id())
+        .unwrap()
+        .generation;
+    let removed = timeout(Duration::from_secs(60), one.remove_id(two.id(), generation)).await;
+    eprintln!(
+        "remove: {removed:?} after {:?}; two: {} not handed over, fault {:?}",
+        started.elapsed(),
+        two.with_target(|t| t.not_handed_over())
+            .await
+            .unwrap_or(u64::MAX),
+        two.fault()
+    );
+    assert!(matches!(removed, Ok(Ok(_))), "{removed:?}");
+    assert_eq!(held(&one), 31);
+    for n in [&two, &one] {
+        let _ = n.stop().await;
+    }
+}
+
+// As the dev mesh of 5 Dec: two members, every row on both; the one that stays let its copies go on purpose
+// (forget_local, as an application's prune of expired rows does), and the one removed lets them go too while it
+// hands over (its prune: noted, the copies kept until handed). The remove completes: every member let those rows go,
+// none failed to take them. Before, the drain stopped at the first row ("no member keeps") and the leaving node's
+// own release was refused while it handed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_member_whose_rows_the_other_released_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg =
+        test_config("[tables]\nnote = { type = \"stray\", parity = { nodes = 2, zones = 2 } }");
+    cfg.stray_schema(
+        "note",
+        "CREATE TABLE IF NOT EXISTS note(id TEXT PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.data_dir = dir.path().join("one");
+    cfg.node.zone = "fsn".into();
+    cfg.cluster.voters = 3;
+    let one = Node::found(cfg.clone()).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while one.leader() != Some(one.id()) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cfg.node.id = "two".into();
+    cfg.node.zone = "fra".into();
+    cfg.node.data_dir = dir.path().join("two");
+    let two = Node::join(cfg.clone(), &authorize(&cfg, &one))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        while one
+            .0
+            .raft
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .membership()
+            .voter_ids()
+            .count()
+            != 2
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let row = |id: &str| Row {
+        id: id.into(),
+        value: format!("{{\"body\":\"{id}\"}}"),
+        blob: None,
+    };
+    let hints = [one.0.peer.name.clone(), "two".to_string()];
+    let hints: Vec<&str> = hints.iter().map(String::as_str).collect();
+    let ids: Vec<String> = (0..30).map(|i| format!("n-{i}")).collect();
+    for id in &ids {
+        two.put_stray("note", row(id), &hints).await.unwrap();
+    }
+    let live = |n: &Node| -> i64 {
+        n.connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM stray.note", [], |r| r.get(0))
+            .unwrap()
+    };
+    timeout(Duration::from_secs(20), async {
+        while live(&one) < 30 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("both hold every row");
+    // The one that stays lets them go, once every copy is delivered.
+    timeout(Duration::from_secs(20), async {
+        for id in &ids {
+            while one.forget_local("note", id).is_err() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+    })
+    .await
+    .expect("released");
+    assert_eq!(live(&one), 0);
+    let started = Instant::now();
+    let generation = one
+        .members()
+        .into_iter()
+        .find(|m| m.id == two.id())
+        .unwrap()
+        .generation;
+    let removal = tokio::spawn({
+        let (one, id) = (one.clone(), two.id());
+        async move { one.remove_id(id, generation).await }
+    });
+    // Retired: its drain stops at the first row, none keeps it. Its own prune lets the rows go: noted.
+    timeout(Duration::from_secs(20), async {
+        while !two.0.links.store.roster().is_retired(two.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("retired");
+    sleep(Duration::from_millis(500)).await;
+    assert!(
+        !removal.is_finished(),
+        "removed though no member keeps its rows"
+    );
+    for id in &ids {
+        let e = two.forget_local("note", id).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+    }
+    let removed = timeout(Duration::from_secs(60), removal)
+        .await
+        .map(|r| r.unwrap());
+    eprintln!("remove: {removed:?} after {:?}", started.elapsed());
+    assert!(matches!(removed, Ok(Ok(_))), "{removed:?}");
+    assert!(!one.members().iter().any(|m| m.id == two.id()));
+    for n in [&two, &one] {
+        let _ = n.stop().await;
+    }
+}
+
+// A remove whose member has much to hand over (here slowed to well past the 10 s a call waits): it waits while the
+// rows go, and completes; before, the remove's call timed out ("outcome unknown") while the drain went on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remove_waits_for_a_long_drain_and_completes() {
+    let (_dir, leader, followers) =
+        wan_cluster_configured(&["a", "z"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let (a, z) = (&followers[0], &followers[1]);
+    let ids: Vec<String> = (0..40).map(|i| format!("slow-{i}")).collect();
+    for id in &ids {
+        z.put_stray("mail", test_row(id), &["z"]).await.unwrap();
+    }
+    // Each row the drain hands over is taken 350 ms late; z's own copies to its new holders (its repair, once it is
+    // retired) do not get through meanwhile: the drain moves them all.
+    for n in [&leader, a] {
+        rpc::HANDOFF_DELAY_MS.lock().unwrap().insert(n.id(), 350);
+        z.0.links
+            .get(n.id())
+            .unwrap()
+            .copy_delay_ms
+            .store(120_000, std::sync::atomic::Ordering::Relaxed);
+    }
+    let on = |n: &Node| ids.iter().filter(|id| live_copies(n, id) == 1).count();
+    eprintln!(
+        "before: rows on the leader {}, a {}, z {}",
+        on(&leader),
+        on(a),
+        on(z)
+    );
+    let started = Instant::now();
+    let generation = leader
+        .members()
+        .into_iter()
+        .find(|m| m.id == z.id())
+        .unwrap()
+        .generation;
+    let removed = timeout(
+        Duration::from_secs(90),
+        leader.remove_id(z.id(), generation),
+    )
+    .await;
+    let took = started.elapsed();
+    for n in [&leader, a] {
+        rpc::HANDOFF_DELAY_MS.lock().unwrap().remove(&n.id());
+    }
+    eprintln!(
+        "remove: {removed:?} after {took:?}; rows on the leader {}, a {}, z {}",
+        on(&leader),
+        on(a),
+        on(z)
+    );
+    assert!(matches!(removed, Ok(Ok(_))), "{removed:?}");
+    assert!(
+        took > Duration::from_secs(10),
+        "{took:?}: not the long drain this test is for"
+    );
+    assert!(
+        ids.iter()
+            .all(|id| live_copies(&leader, id) + live_copies(a, id) >= 1)
+    );
+    for n in [z, a, &leader] {
+        let _ = n.stop().await;
     }
 }

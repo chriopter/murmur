@@ -86,6 +86,10 @@ pub(super) static HELD_WRITE: std::sync::atomic::AtomicBool =
 #[cfg(test)]
 pub(super) static HOLD_REMOVE_ANSWERS: std::sync::Mutex<BTreeMap<u64, bool>> =
     std::sync::Mutex::new(BTreeMap::new());
+/// Members that take each handed-over row this many milliseconds late (a slow disk, a far member).
+#[cfg(test)]
+pub(super) static HANDOFF_DELAY_MS: std::sync::Mutex<BTreeMap<u64, u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
 /// Members that answer a drain only once taken out of here, then break the connection; HELD_DRAIN once one is held.
 #[cfg(test)]
 pub(super) static HOLD_DRAIN_ANSWERS: std::sync::Mutex<BTreeSet<u64>> =
@@ -796,6 +800,19 @@ impl Node {
                 let _guard = self.0.membership_lock.lock().await;
                 self.require_majority_without(sender, false, false).await?;
                 reply!(self.retire_member(sender).await?)
+            }
+            "drain_left" => {
+                let state = self.drain_left(arg!()).await?;
+                // Done; then the connection breaks before the answer leaves, while the test holds it.
+                #[cfg(test)]
+                if state.0.is_none() && HOLD_DRAIN_ANSWERS.lock().unwrap().contains(&self.id()) {
+                    HELD_DRAIN.store(true, std::sync::atomic::Ordering::SeqCst);
+                    while HOLD_DRAIN_ANSWERS.lock().unwrap().contains(&self.id()) {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                    panic!("the test breaks the connection here");
+                }
+                reply!(state)
             }
             "drain" => {
                 self.wait_for_retirement(arg!()).await?;
