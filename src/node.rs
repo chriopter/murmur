@@ -610,6 +610,8 @@ impl Node {
             .name("stray-writer".into())
             .spawn(move || {
                 let mut last_replica = Instant::now();
+                // Whether the last foreground batch held more than one write: others are writing at the same time.
+                let mut concurrent = false;
                 loop {
                     let mut first = Vec::new();
                     let next = runtime.block_on(async {
@@ -627,6 +629,13 @@ impl Node {
                         }
                     });
                     let Some(replica) = next else { break };
+                    // While several write at once, a short wait for what else is on its way: one commit for all of
+                    // it. A commit is quick (no fsync in WAL mode), so without the wait each held a row or two, every
+                    // one rewriting a page of each B-tree it touches: twice the bytes per row and a sixth of the CPU in
+                    // commits. A lone writer, one row after the other, never waits.
+                    if concurrent && !first.is_empty() && first.len() < 256 {
+                        std::thread::sleep(GROUP_WAIT);
+                    }
                     if replica.is_some() {
                         last_replica = Instant::now();
                     }
@@ -639,6 +648,7 @@ impl Node {
                             first.push(write);
                         }
                         if !first.is_empty() {
+                            concurrent = first.len() > 1;
                             target.foreground_batch(first, || queued.try_recv().ok());
                             if !target.single_member {
                                 committed.notify_one();
@@ -4125,6 +4135,9 @@ fn attached(dir: &Path) -> Result<Connection> {
     .map_err(err)?;
     Ok(c)
 }
+
+/// How long the stray writer waits after the first of a few foreground writes before it commits them (group commit).
+const GROUP_WAIT: Duration = Duration::from_millis(2);
 
 /// Plans that do not depend on the values bound (SQLite's query planner stability guarantee): else a statement whose
 /// plan SQLite judged by a bound value is prepared again for every new value, which was half of all SQLite time.
