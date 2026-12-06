@@ -2592,20 +2592,9 @@ impl Node {
             .filter(|_| record.deleted.is_none())
             .and_then(|t| t.decode(&record.row.value).ok())
     }
+    /// The writer thread commits every first copy queued meanwhile in one transaction (group commit); the caller
+    /// is answered after that commit, so what it was told is stored survives a crash.
     async fn first_copy(&self, record: Record) -> Result<()> {
-        // Check membership while holding the same mutex as the repair scan.
-        // A row written beyond the scan's high-water mark must queue copies.
-        if self.0.writes.capacity() == self.0.writes.max_capacity()
-            && !self.0.writes.is_closed()
-            && self.0.links.store.roster().peers.len() == 1
-            && tokio::runtime::Handle::current().runtime_flavor()
-                == tokio::runtime::RuntimeFlavor::MultiThread
-            && let Ok(target) = self.0.target.try_lock()
-            && self.0.links.store.roster().peers.len() == 1
-            && target.try_single(&record)?
-        {
-            return Ok(());
-        }
         let columns = self.decode_columns(&record);
         let (reply, rx) = tokio::sync::oneshot::channel();
         let write = Write {
@@ -2615,22 +2604,6 @@ impl Node {
             dependencies: None,
             reply,
         };
-        // A solitary foreground row can use the idle writer directly. Under
-        // contention the queue still groups commits.
-        if write.record.path.is_none()
-            && self.0.writes.capacity() == self.0.writes.max_capacity()
-            && !self.0.writes.is_closed()
-            && tokio::runtime::Handle::current().runtime_flavor()
-                == tokio::runtime::RuntimeFlavor::MultiThread
-            && let Ok(mut target) = self.0.target.try_lock()
-            && self.0.links.store.roster().peers.len() > 1
-        {
-            target.single_member = false;
-            if let Some(ack) = target.try_first(&write)? {
-                self.0.fresh_work.notify_one();
-                return ack.require_stored();
-            }
-        }
         self.0.writes.send(write).await.map_err(err)?;
         rx.await.map_err(err)??.require_stored()?;
         Ok(())
@@ -10989,4 +10962,231 @@ async fn a_remove_waits_for_a_long_drain_and_completes() {
     for n in [z, a, &leader] {
         let _ = n.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burst_of_concurrent_first_copies_groups_into_few_transactions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config("[tables.mail]\ntype='stray'\nparity.nodes=2");
+    cfg.node.data_dir = dir.path().into();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    let node = Node::found(cfg).await.unwrap();
+    stop_maintenance(&node).await;
+
+    let commits = Arc::new(AtomicUsize::new(0));
+    let count = commits.clone();
+    node.0.target.lock().unwrap().set_commit_hook(Some(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        false
+    }));
+
+    const N: usize = 64;
+    let barrier = Arc::new(tokio::sync::Barrier::new(N));
+    let mut tasks = Vec::with_capacity(N);
+    for i in 0..N {
+        let node = node.clone();
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            node.put_stray("mail", test_row(&format!("burst-{i}")), &[])
+                .await
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    let burst_commits = commits.load(Ordering::SeqCst);
+    assert!(
+        (1..N / 2).contains(&burst_commits),
+        "expected {N} concurrent puts to group into few transactions, got {burst_commits}"
+    );
+
+
+    let stored: i64 = node
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM stray.mail", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, N as i64);
+
+    node.0.target.lock().unwrap().clear_commit_hook();
+    node.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_copy_callers_resolve_only_after_commit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config("[tables.mail]\ntype='stray'\nparity.nodes=2");
+    cfg.node.data_dir = dir.path().into();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    let node = Node::found(cfg).await.unwrap();
+    stop_maintenance(&node).await;
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let gated = Arc::new(AtomicBool::new(false));
+    let committed = Arc::new(AtomicBool::new(false));
+    {
+        let gated = gated.clone();
+        let committed = committed.clone();
+        node.0.target.lock().unwrap().set_commit_hook(Some(move || {
+            if !gated.swap(true, Ordering::SeqCst) {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                committed.store(true, Ordering::SeqCst);
+            }
+            false
+        }));
+    }
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::spawn({
+        let node = node.clone();
+        async move {
+            node.parity_write(move |_| {
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            })
+            .await
+        }
+    });
+    tokio::task::spawn_blocking(move || held_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    const N: usize = 4;
+    let mut tasks = Vec::with_capacity(N);
+    for i in 0..N {
+        let node = node.clone();
+        tasks.push(tokio::spawn(async move {
+            node.put_stray("mail", test_row(&format!("wait-{i}")), &[])
+                .await
+        }));
+    }
+    timeout(Duration::from_secs(5), async {
+        while node.0.writes.capacity() > node.0.writes.max_capacity() - N {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    go_tx.send(()).unwrap();
+    blocker.await.unwrap().unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(30)).await;
+    assert!(!committed.load(Ordering::SeqCst));
+    assert!(
+        tasks.iter().all(|t| !t.is_finished()),
+        "a caller resolved before SQLite committed"
+    );
+    let visible: i64 = node
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM stray.mail", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(visible, 0);
+
+    release_tx.send(()).unwrap();
+    for task in tasks {
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    assert!(committed.load(Ordering::SeqCst));
+    let visible: i64 = node
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM stray.mail", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(visible, N as i64);
+
+    node.0.target.lock().unwrap().clear_commit_hook();
+    node.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failing_group_commit_fails_all_callers_of_that_batch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config("[tables.mail]\ntype='stray'\nparity.nodes=2");
+    cfg.node.data_dir = dir.path().into();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    let node = Node::found(cfg).await.unwrap();
+    stop_maintenance(&node).await;
+
+    let failed_commits = Arc::new(AtomicUsize::new(0));
+    let count = failed_commits.clone();
+    node.0.target.lock().unwrap().set_commit_hook(Some(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::spawn({
+        let node = node.clone();
+        async move {
+            node.parity_write(move |_| {
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            })
+            .await
+        }
+    });
+    tokio::task::spawn_blocking(move || held_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    const N: usize = 8;
+    let mut tasks = Vec::with_capacity(N);
+    for i in 0..N {
+        let node = node.clone();
+        tasks.push(tokio::spawn(async move {
+            node.put_stray("mail", test_row(&format!("fail-{i}")), &[])
+                .await
+        }));
+    }
+    timeout(Duration::from_secs(5), async {
+        while node.0.writes.capacity() > node.0.writes.max_capacity() - N {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    go_tx.send(()).unwrap();
+    blocker.await.unwrap().unwrap();
+
+    for task in tasks {
+        assert!(task.await.unwrap().is_err());
+    }
+    assert_eq!(failed_commits.load(Ordering::SeqCst), 1);
+
+
+    let stored: i64 = node
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM stray.mail", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 0);
+
+    node.0.target.lock().unwrap().clear_commit_hook();
+    node.put_stray("mail", test_row("after-clear"), &[])
+        .await
+        .unwrap();
+    node.stop().await.unwrap();
 }

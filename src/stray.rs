@@ -173,6 +173,8 @@ pub(crate) struct ParityCompletion {
     pub next: Option<Lane>,
 }
 
+pub(crate) const FOREGROUND_BATCH: usize = 512;
+
 pub(crate) struct Target {
     pub draining: bool,
     pub single_member: bool,
@@ -180,7 +182,6 @@ pub(crate) struct Target {
     present: std::collections::BTreeSet<u64>,
     // The wall clock at the last look at the members, with the monotonic clock then: a jump between them shows.
     clock: Option<(i64, std::time::Instant)>,
-    last_group: Option<std::time::Instant>,
     // Lowest committed queue slot touched since the lane last woke.
     pub dirty: std::sync::Arc<[std::sync::atomic::AtomicI64; 2]>,
     pub tables: std::sync::Arc<BTreeMap<String, Relation>>,
@@ -325,7 +326,6 @@ impl Target {
             single_member: false,
             present: Default::default(),
             clock: None,
-            last_group: None,
             dirty: std::sync::Arc::new([i64::MAX.into(), i64::MAX.into()]),
             draining: false,
             db,
@@ -386,7 +386,6 @@ impl Target {
             single_member: false,
             present: Default::default(),
             clock: None,
-            last_group: None,
             dirty: self.dirty.clone(),
             draining: false,
             db,
@@ -983,10 +982,7 @@ impl Target {
         self.write_available(batch, || None)
     }
 
-    pub fn foreground_batch(&mut self, batch: Vec<Write>, next: impl FnMut() -> Option<Write>) {
-        if batch.len() > 1 {
-            self.last_group = Some(std::time::Instant::now());
-        }
+    pub fn foreground_batch(&self, batch: Vec<Write>, next: impl FnMut() -> Option<Write>) {
         self.write_available(batch, next);
     }
 
@@ -1046,7 +1042,7 @@ impl Target {
                 if index == batch.len() && !isolate_rows {
                     // Include callers that arrived during this transaction.
                     // Never wait to fill a batch or delay a solitary commit.
-                    while batch.len() < 256 {
+                    while batch.len() < FOREGROUND_BATCH {
                         let Some(write) = next() else { break };
                         if compact.is_some()
                             && (!write.parity || self.compact_relation(&write.record).is_none())
@@ -1147,62 +1143,17 @@ impl Target {
         Ok(changes != 0)
     }
 
-    // Never wait for another SQLite writer on a runtime worker. The queued
-    // writer retries with the usual busy timeout if it finds a checkpoint.
-    pub fn try_single(&self, r: &Record) -> Result<bool> {
-        if self.group_busy() {
-            return Ok(false);
-        }
-        let Some((table, key, relation)) = self.compact_relation(r) else {
-            return Ok(false);
-        };
-        if self.draining {
-            return Ok(false);
-        }
-        let _subscriptions = self.events.writing();
-        let Some(tx) = self.try_transaction()? else {
-            return Ok(false);
-        };
-        if !matches!(self.insert_compact(r, key, relation, false, None), Ok(true)) {
-            return Ok(false);
-        }
-        let event = self.insert_event(table, key, relation)?;
-        tx.commit().map_err(err)?;
-        if let Some(event) = event {
-            self.events.send(event);
-        }
-        Ok(true)
+    #[cfg(test)]
+    pub(crate) fn set_commit_hook<F>(&mut self, hook: Option<F>)
+    where
+        F: FnMut() -> bool + Send + 'static,
+    {
+        self.db.commit_hook(hook).unwrap();
     }
-    fn try_transaction(&self) -> Result<Option<rusqlite::Transaction<'_>>> {
-        self.db
-            .busy_timeout(std::time::Duration::ZERO)
-            .map_err(err)?;
-        let tx = self.db.unchecked_transaction();
-        self.db
-            .busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(err)?;
-        match tx {
-            Ok(tx) => Ok(Some(tx)),
-            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => Ok(None),
-            Err(e) => Err(err(e)),
-        }
-    }
-    pub fn try_first(&self, write: &Write) -> Result<Option<CopyAck>> {
-        if self.draining || self.group_busy() {
-            return Ok(None);
-        }
-        let _subscriptions = self.events.writing();
-        let Some(tx) = self.try_transaction()? else {
-            return Ok(None);
-        };
-        let mut effects = MergeEffects::default();
-        let ack = self.merge(write, &mut effects, None)?;
-        tx.commit().map_err(err)?;
-        self.publish_merge(ack, effects).map(Some)
-    }
-    fn group_busy(&self) -> bool {
-        self.last_group
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2))
+
+    #[cfg(test)]
+    pub(crate) fn clear_commit_hook(&mut self) {
+        self.db.commit_hook(None::<fn() -> bool>).unwrap();
     }
 
     fn merge(
@@ -1992,21 +1943,6 @@ fn legacy_placement_survives_migration_and_a_repair_batch() {
         target.batch(0, 2, None).unwrap(),
         source.batch(0, 2, None).unwrap()
     );
-}
-
-#[test]
-fn inline_first_copy_yields_a_busy_writer_without_consuming_the_write() {
-    let dir = tempfile::tempdir().unwrap();
-    let t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
-    let lock = Connection::open(dir.path().join("stray.db")).unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let (write, mut rx) = test_write("busy");
-    let now = std::time::Instant::now();
-    assert!(t.try_first(&write).unwrap().is_none());
-    assert!(now.elapsed() < std::time::Duration::from_millis(500));
-    lock.execute_batch("COMMIT").unwrap();
-    t.write_batch(vec![write]);
-    rx.try_recv().unwrap().unwrap().require_stored().unwrap();
 }
 
 #[test]
