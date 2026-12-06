@@ -3486,13 +3486,11 @@ async fn tombstones_drop_payload_and_files_and_migrate_old_markers() {
             .count(),
         0
     );
+    // A deletion lives in records.deleted; the tomb table keeps no row of it.
     let check = |n: &Node| {
         assert_eq!(
-            count(
-                n,
-                "SELECT count(*) FROM stray.__murm_deleted_mail WHERE id='deleted'"
-            ),
-            1
+            count(n, "SELECT count(*) FROM stray.__murm_deleted_mail"),
+            0
         );
         assert_eq!(
             count(
@@ -3540,7 +3538,7 @@ async fn tombstones_drop_payload_and_files_and_migrate_old_markers() {
         .execute_batch(
             "PRAGMA user_version=1;
              ALTER TABLE spread DROP COLUMN known_holders;
-             UPDATE __murm_deleted_mail SET body='old ciphertext';
+             INSERT INTO __murm_deleted_mail(id,body) VALUES('deleted','old ciphertext');
              CREATE TABLE __murm_deleted_retired(id TEXT PRIMARY KEY,value TEXT);
              INSERT INTO __murm_deleted_retired VALUES('old','retired payload')",
         )
@@ -3548,12 +3546,14 @@ async fn tombstones_drop_payload_and_files_and_migrate_old_markers() {
     c.nodes[0] = Node::start(c.cfg[0].clone()).await.unwrap();
     let n = &c.nodes[0];
     check(n);
+    // An earlier version's tomb rows, of a table still configured or not, are gone after the upgrade.
     assert_eq!(
-        count(
-            n,
-            "SELECT count(*) FROM stray.__murm_deleted_retired WHERE id='old' AND value IS NULL"
-        ),
-        1
+        count(n, "SELECT count(*) FROM stray.__murm_deleted_retired"),
+        0
+    );
+    assert_eq!(
+        count(n, "PRAGMA stray.user_version"),
+        3
     );
     assert!(n.put_stray("mail", row.clone(), &[]).await.is_err());
     assert!(

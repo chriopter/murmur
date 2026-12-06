@@ -178,6 +178,21 @@ impl Relation {
         }
         Ok(())
     }
+    /// Empties every tomb table: their rows are not kept any more (a deletion lives in records.deleted).
+    pub fn empty_tombs(db: &Connection) -> Result<()> {
+        let names = db
+            .prepare_cached("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB '__murm_deleted_*'")
+            .map_err(err)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?;
+        for name in names {
+            db.execute(&format!("DELETE FROM {}", ident(&name)), [])
+                .map_err(err)?;
+        }
+        Ok(())
+    }
     // Preserve affinity, defaults and collation when matching tombstones or
     // merging pages. Only id is unique across independent holders.
     pub fn column_definitions(db: &Connection, table: &str) -> Result<String> {
@@ -221,22 +236,6 @@ impl Relation {
         Ok(columns.join(","))
     }
 
-    pub fn mark_deleted(&self, db: &Connection, id: &str) -> Result<()> {
-        // An omitted application column might have a non-NULL default.
-        let columns = db
-            .prepare_cached(&format!("SELECT * FROM {} LIMIT 0", self.tomb))
-            .map_err(err)?;
-        let values = columns
-            .column_names()
-            .map(|name| if name == "id" { "?" } else { "NULL" })
-            .collect::<Vec<_>>()
-            .join(",");
-        db.prepare_cached(&format!("INSERT INTO {} VALUES({values})", self.tomb))
-            .map_err(err)?
-            .execute([id])
-            .map_err(err)?;
-        Ok(())
-    }
     fn raw(&self) -> bool {
         self.names.len() == 2 && self.names.iter().any(|c| c == "value")
     }

@@ -301,6 +301,14 @@ impl Target {
                 tx.pragma_update(None, "user_version", 2).map_err(err)?;
             }
         }
+        if version < 3 {
+            // A deletion lives in records.deleted alone; nothing read the rows of the tomb tables, which a delete
+            // wrote and expiry removed. Emptied here; the tables stay (matches() normalizes through them).
+            Relation::empty_tombs(&tx)?;
+            if version >= 1 {
+                tx.pragma_update(None, "user_version", 3).map_err(err)?;
+            }
+        }
         tx.commit().map_err(err)?;
         let dir = dir.join("blobs");
         fs::create_dir_all(&dir)?;
@@ -1255,7 +1263,6 @@ impl Target {
                 if deleted.is_none()
                     && let Some((table, key, relation)) = named
                 {
-                    relation.mark_deleted(tx, key)?;
                     relation.remove(tx, key, false)?;
                     effects.event = Some(deletion(table, key));
                 }
@@ -1291,7 +1298,7 @@ impl Target {
             let slot = tx.last_insert_rowid();
             if let Some((_, key, relation)) = named {
                 if r.deleted.is_some() {
-                    relation.mark_deleted(tx, key)?;
+                    // A deletion lives in records.deleted: no application row.
                 } else if let Some(columns) = &write.columns {
                     relation.insert_columns(
                         tx,
