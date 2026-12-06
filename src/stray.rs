@@ -196,6 +196,7 @@ impl Target {
         events: Events,
     ) -> Result<Self> {
         let mut db = Connection::open(dir.join("stray.db")).map_err(err)?;
+        crate::node::stable_plans(&db)?;
         db.set_prepared_statement_cache_capacity(32 + config.len() * 8);
         // Acquire the writer lock before reading merge state. A TRUNCATE checkpoint
         // can hold that lock, and SQLite cannot wait on a deferred lock upgrade.

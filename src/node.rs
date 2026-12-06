@@ -4095,6 +4095,7 @@ fn write_refused(e: openraft::errors::ClientWriteError<C>) -> std::io::Error {
 
 fn attached(dir: &Path) -> Result<Connection> {
     let c = Connection::open_in_memory().map_err(err)?;
+    stable_plans(&c)?;
     for (name, file) in [
         ("synchronized", "app.db"),
         ("stray", "stray.db"),
@@ -4123,6 +4124,14 @@ fn attached(dir: &Path) -> Result<Connection> {
     )
     .map_err(err)?;
     Ok(c)
+}
+
+/// Plans that do not depend on the values bound (SQLite's query planner stability guarantee): else a statement whose
+/// plan SQLite judged by a bound value is prepared again for every new value, which was half of all SQLite time.
+pub(crate) fn stable_plans(c: &Connection) -> Result<()> {
+    c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)
+        .map_err(err)?;
+    Ok(())
 }
 
 fn packet_reader(stream: tonic::Streaming<Packet>) -> impl tokio::io::AsyncBufRead + Unpin {
