@@ -4037,12 +4037,16 @@ impl Node {
             tokio::task::yield_now().await;
         }
     }
-    /// Stop without requesting a leadership transfer.
-    /// How many times since its start a member's word did not check and was taken all the same, as
-    /// `[cluster] verify = "warn"` asks (Trust); 0 on every node is what a mesh must show before `enforce`.
+    /// How many times since its start a member's word did not check (Trust, `[cluster] verify`): taken all the same
+    /// with `warn`, refused with `enforce`. It must stay 0 on every node before a mesh switches to `enforce`.
     pub fn verify_warnings(&self) -> u64 {
         self.0.links.store.verify.warnings()
     }
+    /// Whether this node refuses what does not check (`[cluster] verify = "enforce"`).
+    pub fn verify_enforced(&self) -> bool {
+        self.0.links.store.verify.enforced()
+    }
+    /// Stop without requesting a leadership transfer.
     pub async fn stop(&self) -> Result<()> {
         self.0.stop.send_replace(true);
         let tasks = std::mem::take(&mut *self.0.tasks.lock().unwrap());
@@ -11385,8 +11389,9 @@ async fn a_key_no_operator_authorized_is_not_taken_though_the_leader_logged_it()
         .await
     );
     assert!(takes_call_from(&followers[0], &followers[1].0.links.identity).await);
+    // Every refusal counted too, as the admin shows it.
     for n in followers.iter().chain([&leader]) {
-        assert_eq!(n.verify_warnings(), 0, "{}: a refusal counts no warning", n.0.peer.name);
+        assert!(n.verify_enforced() && n.verify_warnings() > 0, "{}: refusals not counted", n.0.peer.name);
     }
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();

@@ -147,14 +147,12 @@ impl Verifying {
     pub(crate) fn set(&self, mode: crate::config::Verify) {
         self.0.0.store(mode == crate::config::Verify::Enforce, std::sync::atomic::Ordering::Relaxed);
     }
-    /// A member's word that does not check (`what`: what, and of which member): whether to refuse it. With `warn`, the
-    /// count goes up and the word is taken as before. Either way one line in the log, the same line at most every
+    /// A member's word that does not check (`what`: what, and of which member): whether to refuse it. The count goes
+    /// up either way; with `warn` the word is taken as before. Either way one line in the log, the same line at most every
     /// 10 minutes (a member without an authorization is met at every handshake).
     pub(crate) fn refuses(&self, what: std::fmt::Arguments) -> bool {
         let enforce = self.0.0.load(std::sync::atomic::Ordering::Relaxed);
-        if !enforce {
-            self.0.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.0.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let line = what.to_string();
         let now = std::time::Instant::now();
         let mut logged = self.0.2.lock().unwrap();
@@ -170,7 +168,10 @@ impl Verifying {
         }
         enforce
     }
-    /// How many words did not check and were taken (`warn`) since the start.
+    /// How many words did not check since the start (taken with `warn`, refused with `enforce`).
+    pub(crate) fn enforced(&self) -> bool {
+        self.0.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub(crate) fn warnings(&self) -> u64 {
         self.0.1.load(std::sync::atomic::Ordering::Relaxed)
     }
