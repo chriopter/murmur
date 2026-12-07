@@ -11,6 +11,8 @@ key      = "node.key"               # own key (murmur node-key new), never copie
 mesh   = "example"                  # the mesh's name; join authorizations name it
 # SHA-256 of each operator public key whose join authorizations count (murmur operator-key public)
 operator_keys = ["0000000000000000000000000000000000000000000000000000000000000000"]
+# What a member's word that does not check does here: "warn" (default) takes it, logs and counts it; "enforce" refuses it
+verify = "warn"
 voters = 5                          # the closest nodes elect the leader
 # redundancy = 3                    # instead of voters: voters = 3, and stray tables without parity keep
 #                                   # 2 copies in 2 zones (what survives the loss of one node or zone)

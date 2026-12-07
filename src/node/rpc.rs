@@ -75,6 +75,23 @@ fn certified_key(
     )
     .map_err(|e| Status::unauthenticated(e.to_string()))
 }
+/// A Raft message names its author: the leader of an append, a snapshot or a hand-over of the lead, the candidate of a
+/// vote. Only that member itself may send it, on a connection of its own key: never another member in its name, so a
+/// member cannot pass for a leader the mesh did not elect.
+pub(super) fn authored(store: &Store, author: u64, sender: u64) -> Result<()> {
+    if author == sender
+        || !store.verify.refuses(format_args!(
+            "a Raft message in the name of member {} sent by member {}",
+            store.member_label(author),
+            store.member_label(sender)
+        ))
+    {
+        return Ok(());
+    }
+    Err(crate::refused(format!(
+        "a Raft message of member {author:x} sent by member {sender:x}: only its author sends it"
+    )))
+}
 /// Leaders that take a forwarded write but never answer it; HELD_WRITE once one is held.
 #[cfg(test)]
 pub(super) static HOLD_WRITE_ANSWERS: std::sync::Mutex<BTreeSet<u64>> =
@@ -198,6 +215,7 @@ impl Mesh for Node {
                         openraft::raft::AppendEntriesRequest<C>,
                     ) = crate::codec::from_slice(&data).map_err(invalid)?;
                     let (term, author) = (req.vote.leader_id.term, req.vote.leader_id.node_id);
+                    authored(&node.0.links.store, author, sender).map_err(io_to_status)?;
                     let ack: StreamAppendResult<C> = node
                         .0
                         .raft
@@ -262,6 +280,10 @@ impl Mesh for Node {
         if header.method == "snapshot" {
             let (v, meta, expected): (VoteOf<C>, SnapshotMetaOf<C>, u64) =
                 crate::codec::from_slice(&header.data).map_err(invalid)?;
+            if !member {
+                return Err(Status::permission_denied("unknown member"));
+            }
+            authored(&self.0.links.store, v.leader_id.node_id, sender).map_err(io_to_status)?;
             use crate::synchronized::SnapshotImage;
             use tokio::io::AsyncWriteExt;
             let (path, mut file) = self.incoming_file().await.map_err(failed)?;
@@ -846,16 +868,28 @@ impl Node {
             "staying" => reply!(self.staying()),
             "probe" => reply!(self.witness(arg!()).await?),
             "append" => {
+                let request: openraft::raft::AppendEntriesRequest<C> = arg!();
+                authored(&self.0.links.store, request.vote.leader_id.node_id, sender)?;
                 let r: StreamAppendResult<C> = raft
-                    .append_entries(arg!())
+                    .append_entries(request)
                     .await
                     .map_err(err)?
                     .map_err(Into::into);
                 reply!(r)
             }
-            "vote" => reply!(raft.vote(arg!()).await.map_err(err)?),
-            "prevote" => reply!(raft.pre_vote(arg!()).await.map_err(err)?),
-            "transfer" => reply!(raft.handle_transfer_leader(arg!()).await.map_err(err)?),
+            "vote" | "prevote" => {
+                let request: openraft::raft::VoteRequest<C> = arg!();
+                authored(&self.0.links.store, request.vote.leader_id.node_id, sender)?;
+                match p.method.as_str() {
+                    "vote" => reply!(raft.vote(request).await.map_err(err)?),
+                    _ => reply!(raft.pre_vote(request).await.map_err(err)?),
+                }
+            }
+            "transfer" => {
+                let request: openraft::raft::TransferLeaderRequest<C> = arg!();
+                authored(&self.0.links.store, request.from_leader().leader_id.node_id, sender)?;
+                reply!(raft.handle_transfer_leader(request).await.map_err(err)?)
+            }
             // A join a member received and sends on: checked again here, admitted only by the leader.
             "admit" => {
                 let request: super::JoinRequest = arg!();

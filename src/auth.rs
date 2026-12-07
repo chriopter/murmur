@@ -117,6 +117,8 @@ pub struct Identity {
     pkcs8: Vec<u8>,
     public: Vec<u8>,
     cert: CertificateDer<'static>,
+    // Once set (`guard`), a member this node calls must show it is vouched for (`vouched`), not only its key.
+    gate: std::sync::OnceLock<(Store, Trust)>,
 }
 impl Identity {
     /// Load the node key. It is never created here: `murmur node-key new` (or `create`) makes it on the machine.
@@ -178,7 +180,13 @@ impl Identity {
             pkcs8,
             public,
             cert,
+            gate: std::sync::OnceLock::new(),
         })
+    }
+    /// From now on, a member this node calls must be one it knew before operator authorizations were checked, or show
+    /// the operator authorization for its key in its certificate (`vouched`).
+    pub(crate) fn guard(&self, store: Store, trust: Trust) {
+        let _ = self.gate.set((store, trust));
     }
     /// The same key with a certificate that carries an operator authorization: what a joiner shows.
     pub(crate) fn with_authorization(&self, authorization: &Authorization) -> Result<Self> {
@@ -211,7 +219,12 @@ impl Identity {
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(err)?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Verifier::Pin(key.to_vec())))
+            .with_custom_certificate_verifier(Arc::new(match self.gate.get() {
+                Some((store, trust)) => {
+                    Verifier::Vouched(key.to_vec(), store.clone(), trust.clone())
+                }
+                None => Verifier::Pin(key.to_vec()),
+            }))
             .with_client_auth_cert(
                 vec![self.cert.clone()],
                 PrivatePkcs8KeyDer::from(self.pkcs8.clone()).into(),
@@ -482,10 +495,34 @@ pub fn new_operator_key(path: &Path) -> Result<String> {
 }
 
 enum Verifier {
-    // A client pins the key id of the member it calls.
+    // A client pins the key id of the member it calls (a joiner, the members its grant names).
     Pin(Vec<u8>),
-    // A member accepts members, removed members (to hand over) and authorized joiners.
+    // A member pins the key id of the member it calls, which must be vouched for (`vouched`).
+    Vouched(Vec<u8>, Store, Trust),
+    // A member accepts members and removed members (to hand over) that are vouched for, and authorized joiners.
     Members(Store, Trust),
+}
+
+/// Whether a member (or removed member) with key id `key` shows that the operator let it in: its certificate carries
+/// an operator authorization pinned here, for this mesh, its key and, if it is a member, its name. Expiry does not
+/// count: it bounds when a join may happen, not how long a member stays. The member list itself is what the leader
+/// logged, and the log is the leader's word alone: without this, a member that leads (or lies about leading) could
+/// admit any key, and the others would take it. With `verify = "warn"` one without is taken, logged and counted.
+fn vouched(store: &Store, trust: &Trust, cert: &CertificateDer<'_>, key: &[u8]) -> bool {
+    let roster = store.roster();
+    let name = roster.peers.values().find(|p| p.key == key).map(|p| p.name.clone());
+    let shown = certificate_authorization(cert).map(|a| a.verify(trust));
+    let why = match shown {
+        Some(Ok(g)) if g.node == key && name.as_ref().is_none_or(|name| g.name == *name) => return true,
+        Some(Ok(_)) => "shows an operator authorization for another key or name",
+        Some(Err(_)) => "shows an operator authorization not signed by an operator key pinned here for this mesh",
+        None => "shows no operator authorization",
+    };
+    !store.verify.refuses(format_args!(
+        "member {} ({}) {why}",
+        name.as_deref().unwrap_or("removed or not in the member list"),
+        hex(key)
+    ))
 }
 impl std::fmt::Debug for Verifier {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -547,7 +584,12 @@ impl ServerCertVerifier for Verifier {
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         let key = public(end_entity)
             .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        if !matches!(self, Self::Pin(k) if *k == key) {
+        let accepted = match self {
+            Self::Pin(k) => *k == key,
+            Self::Vouched(k, store, trust) => *k == key && vouched(store, trust, end_entity, &key),
+            Self::Members(..) => false,
+        };
+        if !accepted {
             return Err(rustls::Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
             ));
@@ -568,7 +610,7 @@ impl Verifier {
         };
         let r = store.roster();
         if r.peers.values().any(|p| p.key == key) || r.removed.contains(&key) {
-            return true;
+            return vouched(store, trust, end_entity, &key);
         }
         // A joiner: an operator authorized exactly this key, and it was never a member. The name is checked when
         // it asks to join.

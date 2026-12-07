@@ -440,7 +440,7 @@ Rule of thumb: if a row changes after it is written, it is synced. If it is writ
 #### Who may connect
 
 - **Own key per node:** ML-DSA-87, made on its machine (`murmur node-key new`); the file holds only the 32-byte seed, owner-readable, and is never copied. There is no certificate authority. The member list names a node by the SHA-256 of its public key.
-- **Mutual TLS only:** TLS 1.3 with ML-KEM-1024 as the only key exchange (no X25519, no hybrid, nothing to downgrade to) and ML-DSA-87 certificates. A node accepts a connection only from a key in the member list, a removed key (to hand over), or a joiner whose certificate carries an operator authorization for exactly its key.
+- **Mutual TLS only:** TLS 1.3 with ML-KEM-1024 as the only key exchange (no X25519, no hybrid, nothing to downgrade to) and ML-DSA-87 certificates. A node accepts a connection only from a key in the member list, a removed key (to hand over), or a joiner whose certificate carries an operator authorization for exactly its key. With `[cluster] verify = "enforce"` a member, too, must show the operator authorization for its key and name in its certificate (the one it joined with, or one the operator gave it later with `murmur grant`); `warn`, the default, logs and counts one that shows none (`murmur status`: "mesh verify warnings").
 - **Operator key:** ML-DSA-87, kept in the operator's password manager. Every node's config pins its SHA-256 (`operator_keys`). It signs join authorizations; nodes never hold it.
 
 #### Membership
@@ -452,7 +452,7 @@ Rule of thumb: if a row changes after it is written, it is synced. If it is writ
 
 #### What is not protected
 
-- **Every member is fully trusted:** the majority vote protects against failures, not against a taken-over node. Such a node can change and delete synced data, delete stray rows, and remove nodes. Operator authorizations are checked by the members a joiner reaches and by the leader, not when the admission is applied (the log entry carries only the leader's signature): a taken-over node that becomes leader can admit any key that was never a member. Encrypt and sign what must survive that in your app.
+- **Every member is fully trusted:** the majority vote protects against failures, not against a taken-over node. Such a node can change and delete synced data, delete stray rows, and remove nodes. Operator authorizations are checked by the members a joiner reaches and by the leader, not when the admission is applied (the log entry carries only the leader's signature): a taken-over node that becomes leader can log the admission of any key that was never a member; with `verify = "enforce"` the others do not talk to that key. It can also cut one node off or stop it by telling it a false member list. Raft messages are taken only from their author, and DDL from the log only under the leader's own rules. Encrypt and sign what must survive that in your app.
 
 </details>
 

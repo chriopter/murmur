@@ -377,6 +377,16 @@ impl Node {
             }
             _ => {}
         }
+        let mut identity = identity;
+        store.verify.set(cfg.cluster.verify);
+        // The operator authorization it joined with (or was given since, `apply_grant`), in its certificate at every
+        // start: what the members check (`auth::vouched`).
+        if let Some(credential) = store.credential()? {
+            identity = Arc::new(identity.with_authorization(&credential)?);
+        }
+        // From here on (also when it asks the members for a newer list at start) the members it calls must show
+        // theirs; a joiner's own identity, made for the join, is guarded below.
+        identity.guard(store.clone(), trust.clone());
         let key = identity.key();
         let mut addr = socket.local_addr()?;
         if addr.ip().is_unspecified() {
@@ -510,6 +520,8 @@ impl Node {
                 };
                 tracing::info!(node=%peer.name, "joined mesh");
                 target.reset_handover(0)?;
+                store.set_credential(authorization)?;
+                identity = Arc::new(joining);
                 Some((r, Some(index)))
             }
         };
@@ -546,7 +558,9 @@ impl Node {
             .as_ref()
             .map(|(s, _)| &s.view)
             .or(saved_view.as_ref().map(|(v, _)| v));
-        let tls = tokio_rustls::TlsAcceptor::from(identity.server(store.clone(), trust)?);
+        // A joiner's identity, made for the join: guarded too (the others were above; set once, the same).
+        identity.guard(store.clone(), trust.clone());
+        let tls = tokio_rustls::TlsAcceptor::from(identity.server(store.clone(), trust.clone())?);
         let seen: SeenMap = Arc::new(Mutex::new(crate::mesh::Contacts {
             peers: roster
                 .peers
@@ -4024,6 +4038,11 @@ impl Node {
         }
     }
     /// Stop without requesting a leadership transfer.
+    /// How many times since its start a member's word did not check and was taken all the same, as
+    /// `[cluster] verify = "warn"` asks (Trust); 0 on every node is what a mesh must show before `enforce`.
+    pub fn verify_warnings(&self) -> u64 {
+        self.0.links.store.verify.warnings()
+    }
     pub async fn stop(&self) -> Result<()> {
         self.0.stop.send_replace(true);
         let tasks = std::mem::take(&mut *self.0.tasks.lock().unwrap());
@@ -4416,6 +4435,13 @@ impl Node {
                 .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
                 .await
                 .map_err(|e| confirmed_unapplied(index, e))?;
+        }
+        // For this node itself: kept as the authorization it shows in its certificate from its next start on
+        // (Trust), as one it joined with. So a member that joined before the members checked them gets one.
+        let own = authorization.verify(&crate::auth::Trust::of(&self.0.cfg)?)?;
+        if own.node == self.0.peer.key && own.name == self.0.peer.name {
+            let (store, authorization) = (self.0.links.store.clone(), authorization.clone());
+            tokio::task::spawn_blocking(move || store.set_credential(&authorization)).await.map_err(err)??;
         }
         Ok(())
     }
@@ -11211,4 +11237,256 @@ async fn failing_group_commit_fails_all_callers_of_that_batch() {
         .await
         .unwrap();
     node.stop().await.unwrap();
+}
+
+// ---- A member that lies (key review H8): what it can no longer do. ----
+
+// Two nodes joined to a founder, every node's `[cluster] verify` as given.
+#[cfg(test)]
+async fn verifying_cluster(verify: crate::config::Verify) -> (tempfile::TempDir, Node, Vec<Node>) {
+    // As the operator's rollout: every node on `warn` first; the founder (which joined nobody) is given an
+    // authorization of its own (`apply_grant` on itself); then every node starts again with `verify` as given.
+    let (dir, leader, followers) = wan_cluster_of(&["fast", "slow"], test_config("")).await;
+    let mut own = test_grant(crate::auth::now() + 3600);
+    (own.mesh, own.node, own.name) =
+        (leader.0.cfg.cluster.mesh.clone(), leader.0.peer.key.clone(), leader.0.peer.name.clone());
+    own.issued = crate::auth::now();
+    leader.apply_grant(&crate::auth::testing::operator().authorize(&own).unwrap()).await.unwrap();
+    let mut configs = Vec::new();
+    for n in [&leader].into_iter().chain(followers.iter()) {
+        let mut c = n.0.cfg.clone();
+        c.node.listen = n.0.peer.addr;
+        c.cluster.verify = verify;
+        n.stop().await.unwrap();
+        configs.push(c);
+    }
+    // All at once: a node that starts confirms with the leader that it is a member.
+    let mut started: Vec<Node> = join_all(configs.into_iter().map(Node::start))
+        .await
+        .into_iter()
+        .map(|n| n.unwrap())
+        .collect();
+    let leader = started.remove(0);
+    timeout(Duration::from_secs(20), async {
+        while leader.leader().is_none() || started.iter().any(|f| f.leader() != leader.leader()) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a leader again");
+    // The tests take the one that leads as `leader`.
+    let mut all: Vec<Node> = std::iter::once(leader).chain(started).collect();
+    let lead = all.iter().position(|n| Some(n.id()) == n.leader()).unwrap();
+    let leader = all.remove(lead);
+    all_in_raft(&leader, &all).await;
+    (dir, leader, all)
+}
+
+// A node key in `dir` and its member record as `name`, at an address nobody listens on.
+#[cfg(test)]
+fn rogue_member(dir: &std::path::Path, name: &str) -> (crate::auth::Identity, crate::Peer) {
+    let identity = crate::auth::Identity::create(&dir.join(format!("{name}.key"))).unwrap();
+    let peer = crate::Peer {
+        zone: String::new(),
+        id: crate::auth::node_id(&identity.key()),
+        name: name.into(),
+        addr: "127.0.0.1:9".parse().unwrap(),
+        key: identity.key(),
+        role: Default::default(),
+        markers: Vec::new(),
+    };
+    (identity, peer)
+}
+
+// Whether a member takes a call from `identity` at all (the TLS handshake and its member check).
+#[cfg(test)]
+async fn takes_call_from(member: &Node, identity: &crate::auth::Identity) -> bool {
+    let link = Link::new(&member.0.peer, identity).unwrap();
+    timeout(Duration::from_secs(5), link.call::<_, ()>("ping", &()))
+        .await
+        .is_ok_and(|answer| answer.is_ok())
+}
+
+/// The leader logs the admission of a key no operator authorized (a leader that lies, or a member that got the lead):
+/// the other members list it, but take no call from it, with no authorization, a forged one, or one for another name.
+/// A node the operator authorized is taken by every member, also one that did not know it before it joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_no_operator_authorized_is_not_taken_though_the_leader_logged_it() {
+    let (dir, leader, followers) = verifying_cluster(crate::config::Verify::Enforce).await;
+    all_in_raft(&leader, &followers).await;
+    let (rogue, peer) = rogue_member(dir.path(), "rogue");
+    leader
+        .admit(
+            peer.clone(),
+            b"no authorization".to_vec(),
+            test_grant(crate::auth::now() + 3600),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while followers
+            .iter()
+            .any(|f| !f.0.links.store.roster().peers.contains_key(&peer.id))
+        {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the admission reaches every member");
+    let mesh = leader.0.cfg.cluster.mesh.clone();
+    let signed_by = |operator: &crate::auth::OperatorKey, name: &str| {
+        let mut grant = test_grant(crate::auth::now() + 3600);
+        (grant.mesh, grant.node, grant.name) = (mesh.clone(), peer.key.clone(), name.into());
+        rogue
+            .with_authorization(&operator.authorize(&grant).unwrap())
+            .unwrap()
+    };
+    let other_operator = crate::auth::OperatorKey::from_seed(&[9; crate::auth::SEED_LEN]).unwrap();
+    for member in followers.iter().chain([&leader]) {
+        assert!(
+            !takes_call_from(member, &rogue).await,
+            "taken without an authorization"
+        );
+        assert!(
+            !takes_call_from(member, &signed_by(&other_operator, "rogue")).await,
+            "taken by another operator's"
+        );
+        assert!(
+            !takes_call_from(
+                member,
+                &signed_by(crate::auth::testing::operator(), "someone")
+            )
+            .await,
+            "taken by an authorization for another name"
+        );
+    }
+    // A node that joins now: it lists the rogue too (the leader's list), but takes it no more than the others do.
+    let mut cfg = leader.0.cfg.clone();
+    cfg.node.id = "late".into();
+    cfg.node.data_dir = dir.path().join("late");
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    let late = Node::join(cfg.clone(), &authorize(&cfg, &followers[0])).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !late.0.links.store.roster().peers.contains_key(&peer.id) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the joiner lists the rogue");
+    assert!(!takes_call_from(&late, &rogue).await, "taken by a node that joined after");
+    assert!(takes_call_from(&late, &leader.0.links.identity).await, "the founder, with its own authorization");
+    late.stop().await.unwrap();
+    // Shown an authorization of the pinned operator for its key and name, it would be: what an operator let in.
+    assert!(
+        takes_call_from(
+            &followers[0],
+            &signed_by(crate::auth::testing::operator(), "rogue")
+        )
+        .await
+    );
+    assert!(takes_call_from(&followers[0], &followers[1].0.links.identity).await);
+    for n in followers.iter().chain([&leader]) {
+        assert_eq!(n.verify_warnings(), 0, "{}: a refusal counts no warning", n.0.peer.name);
+    }
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+/// A member sends Raft messages in another member's name: an append or a hand-over of the lead in the leader's name,
+/// a vote for the leader as candidate. Refused, and nothing changes: only the author of a Raft message sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_messages_in_another_members_name_are_refused() {
+    use openraft::type_config::alias::VoteOf;
+    type C = crate::synchronized::C;
+    let (_dir, leader, followers) = verifying_cluster(crate::config::Verify::Enforce).await;
+    all_in_raft(&leader, &followers).await;
+    let (target, liar) = (&followers[0], &followers[1]);
+    let before = target.0.raft.metrics().borrow_watched().clone();
+    let term = before.current_term;
+    let link = liar.0.links.get(target.id()).unwrap();
+    let append = openraft::raft::AppendEntriesRequest::<C> {
+        vote: VoteOf::<C>::new_committed(term + 1, leader.id()),
+        prev_log_id: None,
+        entries: Vec::new(),
+        leader_commit: None,
+    };
+    let appended = link
+        .call::<_, openraft::raft::StreamAppendResult<C>>("append", &append)
+        .await;
+    assert_eq!(
+        appended.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let vote = openraft::raft::VoteRequest::<C> {
+        vote: VoteOf::<C>::new(term + 1, leader.id()),
+        last_log_id: None,
+        leadership_transfer_from: None,
+    };
+    for method in ["vote", "prevote"] {
+        let voted = link
+            .call::<_, openraft::raft::VoteResponse<C>>(method, &vote)
+            .await;
+        assert_eq!(
+            voted.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{method}"
+        );
+    }
+    let transfer = openraft::raft::TransferLeaderRequest::<C>::new(
+        VoteOf::<C>::new_committed(term, leader.id()),
+        liar.id(),
+        None,
+    );
+    let transferred = link.call::<_, ()>("transfer", &transfer).await;
+    assert_eq!(
+        transferred.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let after = target.0.raft.metrics().borrow_watched().clone();
+    assert_eq!(
+        (after.current_term, after.current_leader),
+        (term, Some(leader.id())),
+        "nothing changed"
+    );
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+/// `[cluster] verify = "warn"` (the default, for a rollout): every check runs, and what does not check is taken as
+/// before, logged and counted. A key no operator authorized, logged by the leader, is taken; each time counts. In a
+/// mesh where every member shows its authorization and nobody lies, nothing counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_verify_warn_what_does_not_check_is_taken_and_counted() {
+    let (dir, leader, followers) = verifying_cluster(crate::config::Verify::Warn).await;
+    all_in_raft(&leader, &followers).await;
+    // Every member with its authorization now (the founder's given it, as the operator's step): nothing counts.
+    let counted = |nodes: &[&Node]| nodes.iter().map(|n| n.verify_warnings()).collect::<Vec<_>>();
+    let all: Vec<&Node> = followers.iter().chain([&leader]).collect();
+    let calm = counted(&all);
+    leader.execute_synced("CREATE TABLE calm(id INTEGER PRIMARY KEY)", &[]).await.unwrap();
+    for n in &followers {
+        n.execute_synced("INSERT INTO calm DEFAULT VALUES", &[]).await.unwrap();
+    }
+    assert_eq!(counted(&all), calm, "counted in a mesh where nobody lies");
+    let (rogue, peer) = rogue_member(dir.path(), "rogue");
+    leader
+        .admit(peer.clone(), b"no authorization".to_vec(), test_grant(crate::auth::now() + 3600))
+        .await
+        .unwrap();
+    let member = &followers[0];
+    timeout(Duration::from_secs(10), async {
+        while !member.0.links.store.roster().peers.contains_key(&peer.id) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = member.verify_warnings();
+    assert!(takes_call_from(member, &rogue).await, "refused although verify = \"warn\"");
+    assert!(member.verify_warnings() > before, "not counted");
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
 }

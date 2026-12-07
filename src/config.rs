@@ -134,6 +134,19 @@ pub struct ClusterConfig {
     pub seeds: Vec<String>,
     #[serde(default = "default_repair_grace")]
     pub repair_grace_secs: u32,
+    /// What a node does when a member's word does not check (Trust): `warn` (the default) logs one line and counts it
+    /// (`Node::verify_warnings`), and takes the word as before; `enforce` refuses it. Changed by editing the config
+    /// and restarting the node.
+    #[serde(default)]
+    pub verify: Verify,
+}
+/// `ClusterConfig::verify`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verify {
+    #[default]
+    Warn,
+    Enforce,
 }
 fn default_repair_grace() -> u32 {
     60

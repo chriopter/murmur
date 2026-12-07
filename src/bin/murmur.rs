@@ -253,6 +253,7 @@ async fn status(node: &Node) -> String {
         node.id(),
         node.leaving()
     ));
+    out.push_str(&format!("\nmesh verify warnings: {}", node.verify_warnings()));
     let serving = node.serving();
     match serving.stale_reason {
         None => out.push_str("\nserving: yes"),

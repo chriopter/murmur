@@ -124,7 +124,60 @@ pub struct Store {
     pub(crate) marks: Arc<Mutex<crate::marks::Marks>>,
     // The version of the member list that each member named in an answer or a request.
     rosters: Arc<Mutex<std::collections::BTreeMap<u64, u64>>>,
+    pub(crate) verify: Verifying,
 }
+
+/// What a node does when a member's word does not check (`[cluster] verify`), how often it did not, and when each
+/// distinct line was last logged.
+#[derive(Clone, Default)]
+pub(crate) struct Verifying(Arc<VerifyState>);
+// Whether to refuse (`enforce`), the warnings counted, and when each line was logged last.
+type VerifyState = (
+    std::sync::atomic::AtomicBool,
+    std::sync::atomic::AtomicU64,
+    Mutex<std::collections::HashMap<String, std::time::Instant>>,
+);
+impl Verifying {
+    #[cfg(test)]
+    pub(crate) fn enforcing() -> Self {
+        let v = Self::default();
+        v.set(crate::config::Verify::Enforce);
+        v
+    }
+    pub(crate) fn set(&self, mode: crate::config::Verify) {
+        self.0.0.store(mode == crate::config::Verify::Enforce, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// A member's word that does not check (`what`: what, and of which member): whether to refuse it. With `warn`, the
+    /// count goes up and the word is taken as before. Either way one line in the log, the same line at most every
+    /// 10 minutes (a member without an authorization is met at every handshake).
+    pub(crate) fn refuses(&self, what: std::fmt::Arguments) -> bool {
+        let enforce = self.0.0.load(std::sync::atomic::Ordering::Relaxed);
+        if !enforce {
+            self.0.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let line = what.to_string();
+        let now = std::time::Instant::now();
+        let mut logged = self.0.2.lock().unwrap();
+        if logged.get(&line).is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(600)) {
+            match enforce {
+                true => tracing::warn!("mesh verify: refused: {line}"),
+                false => tracing::warn!("mesh verify warning (taken, as verify = \"warn\"): {line}"),
+            }
+            if logged.len() > 1024 {
+                logged.clear();
+            }
+            logged.insert(line, now);
+        }
+        enforce
+    }
+    /// How many words did not check and were taken (`warn`) since the start.
+    pub(crate) fn warnings(&self) -> u64 {
+        self.0.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+// Meta key: this node's own operator authorization.
+const CREDENTIAL: &str = "credential";
 
 // The layout of this data dir's member records and log (meta "format"); Murmur 0.1 wrote none.
 const FORMAT: u64 = 2;
@@ -235,7 +288,25 @@ impl Store {
             applied_watch: Arc::new(watch::Sender::new(initial_applied)),
             marks: Arc::new(Mutex::new(marks)),
             rosters: Default::default(),
+            verify: Default::default(),
         })
+    }
+
+
+    /// A member as a warning names it: its name and key id, as the member list has them.
+    pub(crate) fn member_label(&self, id: u64) -> String {
+        match self.roster().peers.get(&id) {
+            Some(p) => format!("{} ({})", p.name, p.key.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            None => format!("{id:x} (not in the member list)"),
+        }
+    }
+    /// The operator authorization this node joined with: shown in its certificate, so that members that did not know
+    /// it before can tell an operator let it in.
+    pub(crate) fn credential(&self) -> Result<Option<crate::auth::Authorization>> {
+        meta(&self.meta.lock().unwrap(), CREDENTIAL)
+    }
+    pub(crate) fn set_credential(&self, authorization: &crate::auth::Authorization) -> Result<()> {
+        set(&self.meta.lock().unwrap(), CREDENTIAL, authorization)
     }
 
     /// Once Raft is running, a busy writer is a stall, not a storage failure.
@@ -478,6 +549,88 @@ fn prepare_sql(
     db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
         .map_err(err)?;
     result
+}
+
+/// DDL from the log, run under the rules the leader wrote it under (`prepare_sql`): schema of the main database only,
+/// nothing that attaches a file, sets a pragma, opens a transaction or savepoint, or names a virtual or temporary
+/// table. The log is the leader's word alone: a member that passed for a leader, or a leader that lies, cannot have
+/// another member run anything else (an `ATTACH` of a path on its disk, say). `false`: refused, run no further.
+fn apply_ddl(app: &Connection, sql: &str, verify: &Verifying, leader: &str) -> Result<bool> {
+    use rusqlite::ffi::{SQLITE_OK, sqlite3_set_authorizer};
+    // With `verify = "warn"`, what the rules refuse runs as before: from the start again, unguarded.
+    app.execute_batch("SAVEPOINT murmur_ddl").map_err(err)?;
+    // Through the C API: the log is applied on a borrowed transaction, which rusqlite's own hook needs mutably.
+    let set =
+        unsafe { sqlite3_set_authorizer(app.handle(), Some(log_ddl_rule), std::ptr::null_mut()) };
+    if set != SQLITE_OK {
+        let _ = app.execute_batch("ROLLBACK TO murmur_ddl; RELEASE murmur_ddl");
+        return Err(err(format!("cannot guard DDL from the log (SQLite {set})")));
+    }
+    let result = app.execute_batch(sql);
+    unsafe { sqlite3_set_authorizer(app.handle(), None, std::ptr::null_mut()) };
+    let refused = match result {
+        Ok(()) => false,
+        // Refused by the rules, or an error that is the statement's own (as `VACUUM` in a transaction, or SQL that
+        // does not parse), alike on every member: the leader ran what it wrote, so this is none it wrote.
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::AuthorizationForStatementDenied | rusqlite::ErrorCode::Unknown
+            ) =>
+        {
+            true
+        }
+        Err(e) => {
+            app.execute_batch("ROLLBACK TO murmur_ddl; RELEASE murmur_ddl")
+                .map_err(err)?;
+            return Err(err(e));
+        }
+    };
+    if !refused {
+        app.execute_batch("RELEASE murmur_ddl").map_err(err)?;
+        return Ok(true);
+    }
+    app.execute_batch("ROLLBACK TO murmur_ddl; RELEASE murmur_ddl")
+        .map_err(err)?;
+    let shown: String = sql.chars().take(80).collect();
+    if verify.refuses(format_args!("DDL in the log from leader {leader} the leader's rules refuse: {shown:?}")) {
+        return Ok(false);
+    }
+    app.execute_batch(sql).map_err(err)?;
+    Ok(true)
+}
+
+// `apply_ddl`'s rules, the ones `prepare_sql` writes DDL under.
+unsafe extern "C" fn log_ddl_rule(
+    _: *mut std::ffi::c_void,
+    action: std::ffi::c_int,
+    _: *const std::ffi::c_char,
+    _: *const std::ffi::c_char,
+    database: *const std::ffi::c_char,
+    _: *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    use rusqlite::ffi::*;
+    let refused = matches!(
+        action,
+        SQLITE_ATTACH
+            | SQLITE_DETACH
+            | SQLITE_PRAGMA
+            | SQLITE_TRANSACTION
+            | SQLITE_SAVEPOINT
+            | SQLITE_CREATE_VTABLE
+            | SQLITE_DROP_VTABLE
+            | SQLITE_ANALYZE
+            | SQLITE_CREATE_TEMP_INDEX
+            | SQLITE_CREATE_TEMP_TABLE
+            | SQLITE_CREATE_TEMP_TRIGGER
+            | SQLITE_CREATE_TEMP_VIEW
+            | SQLITE_DROP_TEMP_INDEX
+            | SQLITE_DROP_TEMP_TABLE
+            | SQLITE_DROP_TEMP_TRIGGER
+            | SQLITE_DROP_TEMP_VIEW
+    ) || (!database.is_null()
+        && unsafe { std::ffi::CStr::from_ptr(database) }.to_bytes() == b"temp");
+    if refused { SQLITE_DENY } else { SQLITE_OK }
 }
 
 // EXPLAIN exposes functions evaluated by the DDL itself. Defaults stored in
@@ -961,14 +1114,54 @@ fn apply_sql(
     operations: Vec<Operation>,
     events: &crate::events::Events,
     pending: &mut Vec<crate::RowEvent>,
-) -> Result<()> {
-    use rusqlite::config::DbConfig::*;
-    use rusqlite::session::ConflictAction::SQLITE_CHANGESET_ABORT;
+    verify: &Verifying,
+    leader: &str,
+) -> Result<bool> {
     // Store the 64-bit index in SQLite's two application-owned header fields.
     // A crash after this commit but before raft_meta commits replays the same entry.
     if database_index(app)? >= index {
-        return Ok(());
+        return Ok(true);
     }
+    // A command with DDL the rules refuse (`apply_ddl`) changes nothing: every member that applies it refuses it alike,
+    // so they stay the same, and none stops applying the log for it.
+    app.execute_batch("SAVEPOINT murmur_apply").map_err(err)?;
+    match apply_operations(app, index, operations, events, pending, verify, leader) {
+        Ok(true) => {
+            app.execute_batch("RELEASE murmur_apply").map_err(err)?;
+            Ok(true)
+        }
+        // As an empty command: its index is taken (here and in the SQL index), so a replay after a crash finds it
+        // done like any other, and the commands after it chain on it alike on every member.
+        Ok(false) => {
+            app.execute_batch("ROLLBACK TO murmur_apply; RELEASE murmur_apply")
+                .map_err(err)?;
+            app.pragma_update(None, "application_id", (index >> 32) as i32)
+                .map_err(err)?;
+            app.pragma_update(None, "user_version", index as i32)
+                .map_err(err)?;
+            tracing::error!(
+                index,
+                "refused DDL in the log: the command at this index changes nothing"
+            );
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// `apply_sql` within its savepoint; `false`: DDL the rules refuse, nothing of the command to keep.
+fn apply_operations(
+    app: &Connection,
+    index: u64,
+    operations: Vec<Operation>,
+    events: &crate::events::Events,
+    pending: &mut Vec<crate::RowEvent>,
+    verify: &Verifying,
+    leader: &str,
+) -> Result<bool> {
+    use rusqlite::config::DbConfig::*;
+    use rusqlite::session::ConflictAction::SQLITE_CHANGESET_ABORT;
+    let first_pending = pending.len();
     // DDL can create, rename or drop populated tables outside a changeset.
     let before = operations
         .iter()
@@ -977,7 +1170,12 @@ fn apply_sql(
         .transpose()?;
     for op in &operations {
         match op {
-            Operation::Ddl(sql) => app.execute_batch(sql).map_err(err)?,
+            Operation::Ddl(sql) => {
+                if !apply_ddl(app, sql, verify, leader)? {
+                    pending.truncate(first_pending);
+                    return Ok(false);
+                }
+            }
             Operation::Changes(bytes) => {
                 app.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
                     .map_err(err)?;
@@ -1008,7 +1206,7 @@ fn apply_sql(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 impl Store {
@@ -1274,9 +1472,17 @@ impl RaftStateMachine<C> for Store {
                         if base != meta(&tx, "sql_index")?.unwrap_or(0) {
                             Ok(false)
                         } else {
-                            apply_sql(&app_tx, id.index, operations, &store.events, &mut pending)?;
+                            let applied = apply_sql(
+                                &app_tx,
+                                id.index,
+                                operations,
+                                &store.events,
+                                &mut pending,
+                                &store.verify,
+                                &store.member_label(id.leader_id.node_id),
+                            )?;
                             set(&tx, "sql_index", &id.index)?;
-                            Ok(true)
+                            Ok(applied)
                         }
                     };
                     let won = match e.payload {
@@ -2309,6 +2515,75 @@ async fn follower_wait_observes_stop_before_subscribing() {
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotConnected);
 }
 
+/// DDL in the log that the leader's rules refuse (a lying leader wrote it): the whole command changes nothing, on
+/// every member alike, and the members go on applying the log. Nothing attached, no file written, no pragma set.
+#[test]
+fn ddl_in_the_log_runs_only_under_the_leaders_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside.db");
+    let mut app = Connection::open(dir.path().join("app.db")).unwrap();
+    let events = Default::default();
+    let mut pending = Vec::new();
+    let refused = [
+        format!("ATTACH DATABASE '{}' AS x", outside.display()),
+        format!("VACUUM INTO '{}'", outside.display()),
+        "PRAGMA writable_schema = 1".into(),
+        "CREATE TEMP TABLE t(a)".into(),
+        "CREATE VIRTUAL TABLE v USING fts5(a)".into(),
+        "BEGIN".into(),
+        "CREATE TABLE fine(a); ATTACH DATABASE ':memory:' AS y".into(),
+    ];
+    for (i, sql) in refused.iter().enumerate() {
+        let tx = app.transaction().unwrap();
+        let index = 10 + i as u64;
+        let operations = vec![
+            Operation::Ddl("CREATE TABLE before_it(a)".into()),
+            Operation::Ddl(sql.clone()),
+        ];
+        // Refused (a VACUUM by its own error in the apply's transaction): an empty command, the log goes on.
+        let applied = apply_sql(&tx, index, operations, &events, &mut pending, &Verifying::enforcing(), "test");
+        assert!(matches!(applied, Ok(false)), "{sql}: {applied:?}");
+        match applied {
+            Ok(_) => tx.commit().unwrap(),
+            Err(_) => tx.rollback().unwrap(),
+        }
+        assert_eq!(
+            database_index(&app).unwrap(),
+            index,
+            "{sql}: the index taken, as an empty command's"
+        );
+        let tables: i64 = app
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name IN ('before_it', 'fine')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "{sql}: nothing of the command kept");
+        assert!(!outside.exists(), "{sql}: no file outside");
+    }
+    let databases: i64 = app
+        .query_row("SELECT count(*) FROM pragma_database_list", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(databases, 1, "nothing attached");
+    // With verify = "warn": run as before, and counted.
+    let warn = Verifying::default();
+    let tx = app.transaction().unwrap();
+    let operations = vec![Operation::Ddl("ATTACH DATABASE ':memory:' AS w".into())];
+    assert!(apply_sql(&tx, 19, operations, &events, &mut pending, &warn, "test").unwrap());
+    tx.commit().unwrap();
+    assert_eq!(warn.warnings(), 1);
+    app.execute_batch("DETACH DATABASE w").unwrap();
+    // What a leader writes still goes.
+    let tx = app.transaction().unwrap();
+    let operations = vec![Operation::Ddl("CREATE TABLE kept(id PRIMARY KEY)".into())];
+    assert!(apply_sql(&tx, 20, operations, &events, &mut pending, &Verifying::enforcing(), "test").unwrap());
+    tx.commit().unwrap();
+    assert_eq!(database_index(&app).unwrap(), 20);
+}
+
 #[test]
 fn replay_skips_all_sql_in_a_committed_app_batch() {
     let mut app = Connection::open_in_memory().unwrap();
@@ -2320,14 +2595,18 @@ fn replay_skips_all_sql_in_a_committed_app_batch() {
             (4, "CREATE TABLE replay(id PRIMARY KEY)"),
             (6, "INSERT INTO replay VALUES(1)"),
         ] {
-            apply_sql(
-                &tx,
-                index,
-                vec![Operation::Ddl(sql.into())],
-                &events,
-                &mut pending,
-            )
-            .unwrap();
+            assert!(
+                apply_sql(
+                    &tx,
+                    index,
+                    vec![Operation::Ddl(sql.into())],
+                    &events,
+                    &mut pending,
+                    &Verifying::enforcing(),
+                    "test",
+                )
+                .unwrap()
+            );
         }
         tx.commit().unwrap();
     }
