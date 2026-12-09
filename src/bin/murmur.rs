@@ -253,8 +253,15 @@ async fn status(node: &Node) -> String {
         node.id(),
         node.leaving()
     ));
-    let mode = if node.verify_enforced() { "enforce" } else { "warn" };
-    out.push_str(&format!("\nmesh verify warnings: {} (verify = {mode})", node.verify_warnings()));
+    let mode = if node.verify_enforced() {
+        "enforce"
+    } else {
+        "warn"
+    };
+    out.push_str(&format!(
+        "\nmesh verify warnings: {} (verify = {mode})",
+        node.verify_warnings()
+    ));
     let serving = node.serving();
     match serving.stale_reason {
         None => out.push_str("\nserving: yes"),
@@ -344,7 +351,10 @@ fn operator_key(args: &[String]) -> Result<()> {
             println!("{pin}");
         }
         [cmd, file] if cmd == "public" => {
-            println!("{}", OperatorKey::from_text(&std::fs::read_to_string(file)?)?.pin());
+            println!(
+                "{}",
+                OperatorKey::from_text(&std::fs::read_to_string(file)?)?.pin()
+            );
         }
         _ => {
             return Err(std::io::Error::other(
@@ -426,7 +436,10 @@ async fn authorize(args: &[String]) -> Result<()> {
     }
     let mesh = match mesh {
         Some(mesh) => mesh,
-        None => config().await.map(|c| c.cluster.mesh).map_err(|_| usage())?,
+        None => config()
+            .await
+            .map(|c| c.cluster.mesh)
+            .map_err(|_| usage())?,
     };
     let (Some(operator), Some(node), Some(name)) = (operator, node, name) else {
         return Err(usage());

@@ -331,7 +331,11 @@ async fn authorization_replay_and_revocation() {
     cfg.node.data_dir = c.dir.join("another");
     murmur::new_node_key(&cfg.node.data_dir.join(&cfg.node.key)).unwrap();
     let error = Node::join(cfg, &token).await.map(|_| ()).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
     eventually(|| {
         guest.leader() == Some(leader.id())
             && c.nodes
@@ -373,7 +377,11 @@ async fn authorization_replay_and_revocation() {
         .await
         .map(|_| ())
         .unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
     c.finish().await;
 }
 
@@ -440,7 +448,10 @@ async fn leave_finishes_only_once_a_member_keeps_each_row() {
         } else {
             "DELETE FROM stray.__murm_released WHERE id='queue'||char(0)||?"
         };
-        assert_eq!(n.connection().unwrap().execute(sql, [&row(9).id]).unwrap(), 1);
+        assert_eq!(
+            n.connection().unwrap().execute(sql, [&row(9).id]).unwrap(),
+            1
+        );
     };
     for i in [0, 2] {
         release(&c.nodes[i], true);
@@ -482,7 +493,9 @@ async fn leave_finishes_only_once_a_member_keeps_each_delete() {
     // disk): the leave must not finish, or the row is back once it is gone.
     let c = Cluster::configured(4, "[tables.queue]\ntype='stray'\nparity.nodes=2").await;
     let home = &c.nodes[1];
-    home.put_stray("queue", row(4), &["peer-1", "peer-0"]).await.unwrap();
+    home.put_stray("queue", row(4), &["peer-1", "peer-0"])
+        .await
+        .unwrap();
     eventually(|| count(&c.nodes[0], "SELECT count(*) FROM stray.queue") == 1).await;
     let others = [0, 2, 3];
     let failing = |n: &Node, on: bool| {
@@ -501,7 +514,11 @@ async fn leave_finishes_only_once_a_member_keeps_each_delete() {
     }
     let _ = home.delete_stray("queue", &row(4).id).await;
     let tombstones = "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL";
-    assert_eq!(count(home, tombstones), 1, "the delete is held by the leaving node");
+    assert_eq!(
+        count(home, tombstones),
+        1,
+        "the delete is held by the leaving node"
+    );
     let left = timeout(Duration::from_secs(30), home.leave()).await;
     let live = |c: &Cluster| {
         others
@@ -513,7 +530,9 @@ async fn leave_finishes_only_once_a_member_keeps_each_delete() {
         Ok(Err(e)) => e.to_string(),
         other => panic!(
             "leave: {:?} ({} live copies elsewhere)",
-            other.as_ref().map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string())),
+            other
+                .as_ref()
+                .map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string())),
             live(&c)
         ),
     };
@@ -1530,7 +1549,10 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
     // The operator's key, and its pin: what the operator keeps and what every config holds.
     let operator_key = c.dir.join("operator.key");
     let pin = out(&["operator-key", "new", operator_key.to_str().unwrap()]);
-    assert_eq!(pin, out(&["operator-key", "public", operator_key.to_str().unwrap()]));
+    assert_eq!(
+        pin,
+        out(&["operator-key", "public", operator_key.to_str().unwrap()])
+    );
     std::fs::write(&config, format!(
         "[node]\nid='cli'\nlisten='127.0.0.1:0'\ndata_dir='{}'\nkey='node.key'\n[cluster]\nmesh='example'\noperator_keys=['{pin}']\nvoters=3\nseeds=[]",
         c.dir.join("cli").display()
@@ -1544,7 +1566,12 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
     }
     let started = join_all(c.cfg.iter().map(|cfg| Node::start(cfg.clone()))).await;
     c.nodes = started.into_iter().map(Result::unwrap).collect();
-    eventually(|| c.nodes.iter().all(|n| n.leader().is_some() && n.live_members().len() == 3)).await;
+    eventually(|| {
+        c.nodes
+            .iter()
+            .all(|n| n.leader().is_some() && n.live_members().len() == 3)
+    })
+    .await;
     // The node's key is made on its machine; the operator signs for it.
     let node_key = out(&["node-key", "new"]);
     assert_eq!(node_key, out(&["node-key", "public"]));
@@ -1579,7 +1606,10 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
             if child.try_wait().unwrap().is_some() {
                 return false;
             }
-            if c.nodes[0].members().iter().any(|m| m.name == "cli" && m.live)
+            if c.nodes[0]
+                .members()
+                .iter()
+                .any(|m| m.name == "cli" && m.live)
                 && std::os::unix::net::UnixStream::connect(c.dir.join("cli/admin.sock")).is_ok()
             {
                 break;
@@ -1683,7 +1713,10 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
             eprintln!("murmur remove by name returned {by_name:?}");
             return false;
         }
-        for args in [vec!["remove", id.as_str(), generation.as_str()], vec!["leave"]] {
+        for args in [
+            vec!["remove", id.as_str(), generation.as_str()],
+            vec!["leave"],
+        ] {
             let output = command().args(&args).output().unwrap();
             if !output.status.success() || output.stdout != b"ok\n" {
                 eprintln!("murmur {args:?} returned {output:?}");
@@ -3026,7 +3059,11 @@ async fn a_member_s_data_dir_does_not_join_again_but_starts() {
         .await
         .map(|_| ())
         .unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
     assert!(error.to_string().contains("start it"), "{error}");
     let again = Node::start(c.cfg[2].clone()).await.unwrap();
     eventually(|| again.live_members().len() == 3).await;
@@ -3182,7 +3219,11 @@ async fn a_node_restored_from_an_older_copy_neither_starts_nor_joins() {
         let token = authorize(&c.cfg[i], other);
         let error = Node::join(c.cfg[i].clone(), &token).await.err();
         let error = error.expect("an old copy joined");
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
         // The last state itself starts.
         copy_dir(&last, &dir);
         c.nodes[i] = Node::start(c.cfg[i].clone()).await.unwrap();
@@ -3207,7 +3248,11 @@ async fn a_removed_node_from_an_older_copy_is_not_taken_in_again() {
     let token = authorize(&c.cfg[3], &c.nodes[0]);
     let error = Node::join(c.cfg[3].clone(), &token).await.err();
     let error = error.expect("an older copy of a removed node joined");
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
     sleep(Duration::from_secs(1)).await;
     for n in &c.nodes {
         assert!(
@@ -3551,10 +3596,7 @@ async fn tombstones_drop_payload_and_files_and_migrate_old_markers() {
         count(n, "SELECT count(*) FROM stray.__murm_deleted_retired"),
         0
     );
-    assert_eq!(
-        count(n, "PRAGMA stray.user_version"),
-        3
-    );
+    assert_eq!(count(n, "PRAGMA stray.user_version"), 3);
     assert!(n.put_stray("mail", row.clone(), &[]).await.is_err());
     assert!(
         n.get_stray_from("mail", &row.id, &[])

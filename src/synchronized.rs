@@ -145,7 +145,10 @@ impl Verifying {
         v
     }
     pub(crate) fn set(&self, mode: crate::config::Verify) {
-        self.0.0.store(mode == crate::config::Verify::Enforce, std::sync::atomic::Ordering::Relaxed);
+        self.0.0.store(
+            mode == crate::config::Verify::Enforce,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     /// A member's word that does not check (`what`: what, and of which member): whether to refuse it. The count goes
     /// up either way; with `warn` the word is taken as before. Either way one line in the log, the same line at most every
@@ -156,10 +159,15 @@ impl Verifying {
         let line = what.to_string();
         let now = std::time::Instant::now();
         let mut logged = self.0.2.lock().unwrap();
-        if logged.get(&line).is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(600)) {
+        if logged
+            .get(&line)
+            .is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(600))
+        {
             match enforce {
                 true => tracing::warn!("mesh verify: refused: {line}"),
-                false => tracing::warn!("mesh verify warning (taken, as verify = \"warn\"): {line}"),
+                false => {
+                    tracing::warn!("mesh verify warning (taken, as verify = \"warn\"): {line}")
+                }
             }
             if logged.len() > 1024 {
                 logged.clear();
@@ -293,11 +301,14 @@ impl Store {
         })
     }
 
-
     /// A member as a warning names it: its name and key id, as the member list has them.
     pub(crate) fn member_label(&self, id: u64) -> String {
         match self.roster().peers.get(&id) {
-            Some(p) => format!("{} ({})", p.name, p.key.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            Some(p) => format!(
+                "{} ({})",
+                p.name,
+                p.key.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            ),
             None => format!("{id:x} (not in the member list)"),
         }
     }
@@ -594,7 +605,9 @@ fn apply_ddl(app: &Connection, sql: &str, verify: &Verifying, leader: &str) -> R
     app.execute_batch("ROLLBACK TO murmur_ddl; RELEASE murmur_ddl")
         .map_err(err)?;
     let shown: String = sql.chars().take(80).collect();
-    if verify.refuses(format_args!("DDL in the log from leader {leader} the leader's rules refuse: {shown:?}")) {
+    if verify.refuses(format_args!(
+        "DDL in the log from leader {leader} the leader's rules refuse: {shown:?}"
+    )) {
         return Ok(false);
     }
     app.execute_batch(sql).map_err(err)?;
@@ -1543,7 +1556,11 @@ impl RaftStateMachine<C> for Store {
                                     } => {
                                         let valid = r.peers.get(&signer).is_some_and(|p| {
                                             p.key == crate::auth::key_id(&signer_key)
-                                                && crate::auth::signed(&signer_key, &peer, &signature)
+                                                && crate::auth::signed(
+                                                    &signer_key,
+                                                    &peer,
+                                                    &signature,
+                                                )
                                         });
                                         // A key that was ever a member never comes back: a node whose disk or key
                                         // is lost, or that was removed, joins with a new key.
@@ -1827,7 +1844,10 @@ impl Roster {
     /// Which admission of `id` this is: the leader's time of its last removal (0 if none is kept). A removal
     /// changes it, and the member list carries it, so every member reads the same.
     pub fn generation(&self, id: u64) -> u64 {
-        self.aliases.get(&format!("{REMOVED_AT}{id}")).copied().unwrap_or(0)
+        self.aliases
+            .get(&format!("{REMOVED_AT}{id}"))
+            .copied()
+            .unwrap_or(0)
     }
     pub fn removals(&self) -> std::collections::BTreeMap<u64, i64> {
         self.aliases
@@ -2542,7 +2562,15 @@ fn ddl_in_the_log_runs_only_under_the_leaders_rules() {
             Operation::Ddl(sql.clone()),
         ];
         // Refused (a VACUUM by its own error in the apply's transaction): an empty command, the log goes on.
-        let applied = apply_sql(&tx, index, operations, &events, &mut pending, &Verifying::enforcing(), "test");
+        let applied = apply_sql(
+            &tx,
+            index,
+            operations,
+            &events,
+            &mut pending,
+            &Verifying::enforcing(),
+            "test",
+        );
         assert!(matches!(applied, Ok(false)), "{sql}: {applied:?}");
         match applied {
             Ok(_) => tx.commit().unwrap(),
@@ -2580,7 +2608,18 @@ fn ddl_in_the_log_runs_only_under_the_leaders_rules() {
     // What a leader writes still goes.
     let tx = app.transaction().unwrap();
     let operations = vec![Operation::Ddl("CREATE TABLE kept(id PRIMARY KEY)".into())];
-    assert!(apply_sql(&tx, 20, operations, &events, &mut pending, &Verifying::enforcing(), "test").unwrap());
+    assert!(
+        apply_sql(
+            &tx,
+            20,
+            operations,
+            &events,
+            &mut pending,
+            &Verifying::enforcing(),
+            "test"
+        )
+        .unwrap()
+    );
     tx.commit().unwrap();
     assert_eq!(database_index(&app).unwrap(), 20);
 }
@@ -2799,7 +2838,11 @@ async fn an_admission_records_its_authorization_and_forgets_those_that_can_no_lo
     );
     let (_dir, roster) = replayed(start, &log).await;
     assert!(roster.same_admission(joiner.id, &token, now));
-    let records = roster.aliases.keys().filter(|k| k.starts_with("admitted")).count();
+    let records = roster
+        .aliases
+        .keys()
+        .filter(|k| k.starts_with("admitted"))
+        .count();
     assert_eq!(records, 2, "{:?}", roster.aliases);
 }
 
@@ -2821,7 +2864,10 @@ async fn an_admission_of_a_removed_key_or_with_a_wrong_signer_key_is_not_applied
     let (mut start, log, joiner, _) = admitted_under(admit, now, false);
     start.removed.insert(joiner.key.clone());
     let (_a, roster) = replayed(start, &log).await;
-    assert!(!roster.peers.contains_key(&joiner.id), "a removed key was admitted again");
+    assert!(
+        !roster.peers.contains_key(&joiner.id),
+        "a removed key was admitted again"
+    );
     // Signed by a key that is not the signer's.
     let stranger = crate::auth::Identity::from_seed(&[4; crate::auth::SEED_LEN]).unwrap();
     let (start, log, joiner, _) = admitted_under(
@@ -2838,7 +2884,10 @@ async fn an_admission_of_a_removed_key_or_with_a_wrong_signer_key_is_not_applied
         false,
     );
     let (_b, roster) = replayed(start, &log).await;
-    assert!(!roster.peers.contains_key(&joiner.id), "an admission no member signed was applied");
+    assert!(
+        !roster.peers.contains_key(&joiner.id),
+        "an admission no member signed was applied"
+    );
 }
 
 // A log of Murmur 0.1 (58fccc4), read by this version after a mesh switched in place: its entries decode, and an

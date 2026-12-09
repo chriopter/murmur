@@ -180,7 +180,10 @@ impl Marks {
         let seen = decode(headers, "seen");
         // Every run the member heard of this node: one this data dir does not have (or has an earlier mark of) ran
         // from another copy of it.
-        let heard = seen.flatten().into_iter().chain(decode_all(headers, "seen-runs"));
+        let heard = seen
+            .flatten()
+            .into_iter()
+            .chain(decode_all(headers, "seen-runs"));
         let unknown = heard
             .into_iter()
             .any(|(run, seq)| self.history.get(&run).is_none_or(|own| *own < seq));
@@ -212,7 +215,10 @@ impl Marks {
 
 fn keep_latest(runs: &mut BTreeMap<u64, u64>) {
     while runs.len() > EARLIER_RUNS {
-        let oldest = runs.iter().min_by_key(|(_, seq)| **seq).map(|(run, _)| *run);
+        let oldest = runs
+            .iter()
+            .min_by_key(|(_, seq)| **seq)
+            .map(|(run, _)| *run);
         runs.remove(&oldest.expect("nonempty"));
     }
 }
@@ -311,7 +317,11 @@ mod tests {
         // A save of an earlier snapshot of the marks that finishes last.
         Marks::save(&db, &[(1, (8, 4), vec![])]).unwrap();
         let (_, witness) = open(&dir.path().join("w"));
-        assert_eq!(witness.peers[&1], (9, 5), "an earlier save took back a later mark");
+        assert_eq!(
+            witness.peers[&1],
+            (9, 5),
+            "an earlier save took back a later mark"
+        );
     }
 
     #[test]

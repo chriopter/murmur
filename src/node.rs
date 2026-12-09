@@ -429,7 +429,10 @@ impl Node {
                     Err(e) if e.to_string() == REMOVED => match target.not_handed_over()? {
                         0 => return Err(e),
                         n => {
-                            tracing::warn!(rows = n, "removed from the mesh; started only to hand over the rows not handed over");
+                            tracing::warn!(
+                                rows = n,
+                                "removed from the mesh; started only to hand over the rows not handed over"
+                            );
                             handing_over = true;
                             BTreeSet::new()
                         }
@@ -448,7 +451,9 @@ impl Node {
                 // because an operator signed them. Expiry is for the members to judge, by their clocks.
                 let grant = authorization.grant_for(&trust, &peer.key, &peer.name)?;
                 if grant.via.is_empty() {
-                    return Err(refused("the join authorization names no member to join through"));
+                    return Err(refused(
+                        "the join authorization names no member to join through",
+                    ));
                 }
                 // Its record asks for the role and markers the operator signed, and the leader admits no other.
                 peer.role = grant.role;
@@ -479,7 +484,9 @@ impl Node {
                             .await
                             .map_err(|e| not_connected(format!("{}: {e}", contact.addr)))?
                             .next()
-                            .ok_or_else(|| not_connected(format!("{}: no address", contact.addr)))?;
+                            .ok_or_else(|| {
+                                not_connected(format!("{}: no address", contact.addr))
+                            })?;
                         let member = crate::Peer {
                             zone: String::new(),
                             id: crate::auth::node_id(&contact.key),
@@ -944,7 +951,8 @@ impl Node {
         let node = self.clone();
         tokio::spawn(async move {
             let result = node.read_round().await;
-            *node.0.read_done.lock().unwrap() = (round, result.map_err(|e| (e.kind(), e.to_string())));
+            *node.0.read_done.lock().unwrap() =
+                (round, result.map_err(|e| (e.kind(), e.to_string())));
             *node.0.read_running.lock().unwrap() = false;
             node.0.read_finished.send_replace(round);
         });
@@ -953,8 +961,12 @@ impl Node {
     fn read_wait_reason(&self) -> String {
         match self.leader() {
             None => "no leader is known (an election is under way)".into(),
-            Some(l) if l == self.id() => "this node leads, but no majority confirmed it in time".into(),
-            Some(l) if self.suspects().contains(&l) => format!("the leader {l:x} is held unreachable"),
+            Some(l) if l == self.id() => {
+                "this node leads, but no majority confirmed it in time".into()
+            }
+            Some(l) if self.suspects().contains(&l) => {
+                format!("the leader {l:x} is held unreachable")
+            }
             Some(l) => format!("the leader {l:x} gave no read point in time"),
         }
     }
@@ -969,7 +981,13 @@ impl Node {
                     Err(retry_write("the leader is suspected unreachable"))
                 }
                 Some(id) => {
-                    let ask = async { self.0.links.get(id)?.call::<_, u64>("read_index", &()).await };
+                    let ask = async {
+                        self.0
+                            .links
+                            .get(id)?
+                            .call::<_, u64>("read_index", &())
+                            .await
+                    };
                     tokio::select! {
                         answer = ask => answer,
                         // A leader that went silent is not waited for once another one leads, or once the detector
@@ -1025,7 +1043,10 @@ impl Node {
             return false;
         };
         let answered = self.0.links.seen.lock().unwrap().answered.get(&id).copied();
-        if id != leader || answered.is_some_and(|a| a > at) || now.duration_since(at) > Duration::from_secs(15) {
+        if id != leader
+            || answered.is_some_and(|a| a > at)
+            || now.duration_since(at) > Duration::from_secs(15)
+        {
             *shunned = None;
             return false;
         }
@@ -1084,7 +1105,11 @@ impl Node {
     /// While this node, removed from the mesh, still hands over what only it holds: how many rows (deletes
     /// included) are left. Its owner should keep it running meanwhile; `fault` tells when it has ended.
     pub async fn handover_pending(&self) -> Option<u64> {
-        if !self.0.handing_over.load(std::sync::atomic::Ordering::SeqCst) {
+        if !self
+            .0
+            .handing_over
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
             return None;
         }
         self.with_target(|t| t.not_handed_over()).await.ok()
@@ -1903,6 +1928,9 @@ impl Node {
                     ));
                 }
                 let (sweep, next_grace) = pending.as_ref().unwrap().clone();
+                // The hourly full sweep checks every stray row with its holders: one line, so a wave of parity
+                // copies explains itself in the journal.
+                let full_started = sweep.full.then(Instant::now);
                 let roster = Arc::new(sweep.view.roster.clone());
                 let live = sweep.view.live.clone();
                 let plan = crate::codec::to_vec(&(&sweep, &next_grace))
@@ -1949,6 +1977,14 @@ impl Node {
                     repaired = live;
                     grace = next_grace;
                     pending = None;
+                    if let Some(started) = full_started {
+                        let queued = self.with_target(|t| t.spread_len()).await.unwrap_or(0);
+                        tracing::info!(
+                            queued,
+                            took_ms = started.elapsed().as_millis() as u64,
+                            "full repair sweep: every stray row queued for a parity check with its holders"
+                        );
+                    }
                 }
             }
             // Completion and wake both run on the stray writer. If contact
@@ -2101,9 +2137,16 @@ impl Node {
             .and_then(Result::ok)
         }))
         .await;
-        if let Some(newest) = replies.into_iter().flatten().max_by_key(|(version, _)| *version) {
+        if let Some(newest) = replies
+            .into_iter()
+            .flatten()
+            .max_by_key(|(version, _)| *version)
+        {
             let mut known = self.0.handover_peers.lock().unwrap();
-            if known.as_ref().is_none_or(|(version, _)| newest.0 > *version) {
+            if known
+                .as_ref()
+                .is_none_or(|(version, _)| newest.0 > *version)
+            {
                 tracing::info!(version = newest.0, "learned the members of now");
                 *known = Some(newest);
             }
@@ -2112,7 +2155,8 @@ impl Node {
     /// Whether removed member `id` may still come back with its data dir or hand over what it holds.
     async fn return_open(&self, id: u64) -> Result<bool> {
         let removals = self.0.links.store.roster().removals();
-        self.with_target(move |t| t.return_open(&removals, id)).await
+        self.with_target(move |t| t.return_open(&removals, id))
+            .await
     }
     // What the owner of a removed node learns once it hands over no more, in the words of a start of this data dir.
     async fn handover_fault(&self, why: Option<String>) {
@@ -2180,7 +2224,12 @@ impl Node {
                         Box::pin(async move { link.call("salvage", rows).await })
                     })
                     .await?;
-                refused.extend(offer.refused.into_iter().map(|(i, e)| (records[i].row.id.clone(), e)));
+                refused.extend(
+                    offer
+                        .refused
+                        .into_iter()
+                        .map(|(i, e)| (records[i].row.id.clone(), e)),
+                );
                 left.extend(offer.left.into_iter().map(|i| slots[rows[i].0]));
             }
             let mut again = false;
@@ -2196,7 +2245,12 @@ impl Node {
                     .await;
                 match taken {
                     Ok(offer) => {
-                        refused.extend(offer.refused.into_iter().map(|(_, e)| (file.row.id.clone(), e)));
+                        refused.extend(
+                            offer
+                                .refused
+                                .into_iter()
+                                .map(|(_, e)| (file.row.id.clone(), e)),
+                        );
                         if !offer.left.is_empty() {
                             left.push(slots[i]);
                         }
@@ -2221,7 +2275,11 @@ impl Node {
             failed += refused.len() as u64;
             if again_left {
                 // What is still left stays; the rest of the page is done.
-                let done: Vec<i64> = slots.iter().copied().filter(|s| !left.contains(s)).collect();
+                let done: Vec<i64> = slots
+                    .iter()
+                    .copied()
+                    .filter(|s| !left.contains(s))
+                    .collect();
                 self.with_target(move |t| t.handed(&done, failed)).await?;
                 still_left |= !left.is_empty();
                 left_after = last;
@@ -4165,8 +4223,11 @@ const GROUP_WAIT: Duration = Duration::from_millis(2);
 /// Plans that do not depend on the values bound (SQLite's query planner stability guarantee): else a statement whose
 /// plan SQLite judged by a bound value is prepared again for every new value, which was half of all SQLite time.
 pub(crate) fn stable_plans(c: &Connection) -> Result<()> {
-    c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)
-        .map_err(err)?;
+    c.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+        true,
+    )
+    .map_err(err)?;
     Ok(())
 }
 
@@ -4445,7 +4506,9 @@ impl Node {
         let own = authorization.verify(&crate::auth::Trust::of(&self.0.cfg)?)?;
         if own.node == self.0.peer.key && own.name == self.0.peer.name {
             let (store, authorization) = (self.0.links.store.clone(), authorization.clone());
-            tokio::task::spawn_blocking(move || store.set_credential(&authorization)).await.map_err(err)??;
+            tokio::task::spawn_blocking(move || store.set_credential(&authorization))
+                .await
+                .map_err(err)??;
         }
         Ok(())
     }
@@ -4808,7 +4871,12 @@ impl Node {
         if leader == self.id() {
             self.remove_member(&target).await?;
         } else {
-            let index = self.0.links.get(leader)?.call_once("remove", &target).await?;
+            let index = self
+                .0
+                .links
+                .get(leader)?
+                .call_once("remove", &target)
+                .await?;
             if !itself {
                 self.0
                     .links
@@ -5189,7 +5257,9 @@ impl RemoveTarget {
             return "no such member of that admission: removed already, or removed and admitted again since".into();
         }
         match (&self.name, self.id) {
-            (Some(name), Some(_)) => format!("no member {name} with that key: removed already, or the name is another node's now"),
+            (Some(name), Some(_)) => format!(
+                "no member {name} with that key: removed already, or the name is another node's now"
+            ),
             (_, Some(id)) => format!("no member with id {id}: removed already"),
             _ => "unknown member".into(),
         }
@@ -5540,7 +5610,11 @@ fn raw_join(dir: &std::path::Path, name: &str, via: &Node) -> (crate::Peer, Join
         identity.sign(&peer).unwrap(),
         authorization.clone(),
     );
-    let link = Link::new(&via.0.peer, &identity.with_authorization(&authorization).unwrap()).unwrap();
+    let link = Link::new(
+        &via.0.peer,
+        &identity.with_authorization(&authorization).unwrap(),
+    )
+    .unwrap();
     (peer, request, link)
 }
 #[cfg(test)]
@@ -5837,7 +5911,11 @@ async fn removed_and_alive(by_log: bool) {
         .await
         .map(|_| ())
         .expect_err("a removed data dir joined again");
-    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{refused}"
+    );
     for n in held() {
         n.stop().await.unwrap();
     }
@@ -5972,13 +6050,9 @@ async fn a_row_no_member_keeps_holds_back_no_other() {
         .await
         .unwrap();
     for i in 0..3 {
-        z.put_stray(
-            "mail",
-            test_row(&format!("after-{i}")),
-            &["z"],
-        )
-        .await
-        .unwrap();
+        z.put_stray("mail", test_row(&format!("after-{i}")), &["z"])
+            .await
+            .unwrap();
     }
     z.put_stray_reader("mail", test_row("file"), &[5u8; 10_000][..], &["z"])
         .await
@@ -6007,7 +6081,10 @@ async fn a_row_no_member_keeps_holds_back_no_other() {
         .iter()
         .filter(|id| live_copies(&leader, id) + live_copies(a, id) == 0)
         .collect();
-    assert!(arrived.is_ok(), "held back behind a row no member keeps: {missing:?}");
+    assert!(
+        arrived.is_ok(),
+        "held back behind a row no member keeps: {missing:?}"
+    );
     // The row nobody keeps is still z's to hand over, and counted so; its owner can see that it is pending.
     let left = z.with_target(|t| t.not_handed_over()).await.unwrap();
     assert_eq!(left, 1);
@@ -6070,7 +6147,9 @@ async fn a_silent_holder_holds_back_only_its_own_rows() {
     let [a, b, z] = &followers[..] else { panic!() };
     a.put_stray("mail", test_row("at-a"), &["a"]).await.unwrap();
     b.put_stray("mail", test_row("at-b"), &["b"]).await.unwrap();
-    b.put_stray("mail", test_row("deleted"), &["b"]).await.unwrap();
+    b.put_stray("mail", test_row("deleted"), &["b"])
+        .await
+        .unwrap();
     b.delete_stray("mail", "deleted").await.unwrap();
     let lookup = |n: &Node, id: &'static str| {
         let n = n.clone();
@@ -6094,13 +6173,12 @@ async fn a_silent_holder_holds_back_only_its_own_rows() {
     let to_a = leader.0.links.get(a.id()).unwrap();
     to_a.lost[0].store(1000, std::sync::atomic::Ordering::Relaxed);
     let started = Instant::now();
-    let answer = z
-        .0
-        .links
-        .get(leader.id())
-        .unwrap()
-        .call::<_, Vec<Salvaged>>("salvage", &records)
-        .await;
+    let answer =
+        z.0.links
+            .get(leader.id())
+            .unwrap()
+            .call::<_, Vec<Salvaged>>("salvage", &records)
+            .await;
     let took = started.elapsed();
     to_a.lost[0].store(0, std::sync::atomic::Ordering::Relaxed);
     let answer = answer.unwrap_or_else(|e| panic!("no answer after {took:?}: {e}"));
@@ -6112,7 +6190,11 @@ async fn a_silent_holder_holds_back_only_its_own_rows() {
         "{answer:?}"
     );
     assert!(took < Duration::from_secs(8), "answered after {took:?}");
-    assert_eq!(live_copies(&leader, "at-a"), 0, "took in a row whose holder did not answer");
+    assert_eq!(
+        live_copies(&leader, "at-a"),
+        0,
+        "took in a row whose holder did not answer"
+    );
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
     }
@@ -6132,7 +6214,10 @@ async fn a_return_window_once_over_stays_over_when_the_clock_goes_back() {
     aged.age_removals(24 * 3600);
     leader.0.links.store.seed(aged, None).unwrap();
     let _ = &cfg;
-    assert!(!leader.return_open(z.id()).await.unwrap(), "open a day after the removal");
+    assert!(
+        !leader.return_open(z.id()).await.unwrap(),
+        "open a day after the removal"
+    );
     // The clock is set back a day: by it the removal is minutes old again.
     struct SetBack;
     impl Drop for SetBack {
@@ -6160,7 +6245,9 @@ async fn a_removed_node_offers_again_what_a_failed_leave_gave_a_member_now_gone(
         "[tables.mail]\ntype='stray'\nparity.nodes=1",
     )
     .await;
-    let [c1, c2, a, b] = &followers[..] else { panic!() };
+    let [c1, c2, a, b] = &followers[..] else {
+        panic!()
+    };
     for id in ["r1", "r2"] {
         a.put_stray("mail", test_row(id), &["a"]).await.unwrap();
     }
@@ -6192,13 +6279,15 @@ async fn a_removed_node_offers_again_what_a_failed_leave_gave_a_member_now_gone(
     assert!(
         matches!(&left, Ok(Err(e)) if e.to_string().contains("no member keeps row")),
         "{:?}",
-        left.as_ref().map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string()))
+        left.as_ref()
+            .map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string()))
     );
     assert_eq!(
         live_copies(b, "r1"),
         1,
         "b took r1 in the leave: {:?}",
-        left.as_ref().map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string()))
+        left.as_ref()
+            .map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string()))
     );
     // b is gone without handing anything over.
     b.stop().await.unwrap();
@@ -6215,7 +6304,12 @@ async fn a_removed_node_offers_again_what_a_failed_leave_gave_a_member_now_gone(
     }
     // Then a, which learns it from the log and hands over what it holds.
     remove_quietly(&leader, a, c1, true).await;
-    let held = || [&leader, c1, c2].iter().map(|n| live_copies(n, "r1")).sum::<u32>();
+    let held = || {
+        [&leader, c1, c2]
+            .iter()
+            .map(|n| live_copies(n, "r1"))
+            .sum::<u32>()
+    };
     // Handing over retries back off up to a minute.
     let saved = timeout(Duration::from_secs(90), async {
         while held() == 0 {
@@ -6223,7 +6317,10 @@ async fn a_removed_node_offers_again_what_a_failed_leave_gave_a_member_now_gone(
         }
     })
     .await;
-    assert!(saved.is_ok(), "r1, given only to a member that is gone, was not offered again");
+    assert!(
+        saved.is_ok(),
+        "r1, given only to a member that is gone, was not offered again"
+    );
     for n in [a, c1, c2, &leader] {
         n.stop().await.unwrap();
     }
@@ -6277,7 +6374,9 @@ async fn what_a_removed_node_learns_does_not_reach_a_lagging_member() {
         "[tables.mail]\ntype='stray'\nparity.nodes=1",
     )
     .await;
-    let [c1, c2, a, z] = &followers[..] else { panic!() };
+    let [c1, c2, a, z] = &followers[..] else {
+        panic!()
+    };
     // z has applied log entries, as any member that ran a while has.
     leader
         .execute_synced("CREATE TABLE lag(x)", &[])
@@ -6297,7 +6396,8 @@ async fn what_a_removed_node_learns_does_not_reach_a_lagging_member() {
     let cut = |on: u64| {
         for n in [&leader, c1, c2] {
             for (from, to) in [(n, a), (a, n)] {
-                from.0.links.get(to.id()).unwrap().lost[0].store(on, std::sync::atomic::Ordering::Relaxed);
+                from.0.links.get(to.id()).unwrap().lost[0]
+                    .store(on, std::sync::atomic::Ordering::Relaxed);
             }
         }
     };
@@ -6327,7 +6427,9 @@ async fn what_a_removed_node_learns_does_not_reach_a_lagging_member() {
     let mut cfg = leader.0.cfg.clone();
     cfg.node.id = "d".into();
     cfg.node.data_dir = dir.path().join("d");
-    let d = Node::join(cfg.clone(), &authorize(&cfg, &leader)).await.unwrap();
+    let d = Node::join(cfg.clone(), &authorize(&cfg, &leader))
+        .await
+        .unwrap();
     let admitted = timeout(Duration::from_secs(20), async {
         while !a.0.links.store.roster().peers.contains_key(&d.id()) {
             sleep(Duration::from_millis(100)).await;
@@ -6383,14 +6485,19 @@ async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
     .unwrap();
     // The leader's copies reach a late; meanwhile a's tombstone ends.
     let to_a = leader.0.links.get(a.id()).unwrap();
-    to_a.copy_delay_ms.store(3000, std::sync::atomic::Ordering::Relaxed);
+    to_a.copy_delay_ms
+        .store(3000, std::sync::atomic::Ordering::Relaxed);
     let taken = leader.salvage(&z.0.peer.key, vec![copy, kept]).await;
     assert!(
         matches!(taken.as_deref(), Ok([Salvaged::Taken, Salvaged::Taken])),
         "{taken:?}"
     );
     // The row that was not deleted is taken in: the leader holds it.
-    assert_eq!(live_copies(&leader, "kept"), 1, "a row its holders still have was not taken in");
+    assert_eq!(
+        live_copies(&leader, "kept"),
+        1,
+        "a row its holders still have was not taken in"
+    );
     a.connection()
         .unwrap()
         .execute(
@@ -6398,14 +6505,18 @@ async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
             [],
         )
         .unwrap();
-    to_a.copy_delay_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+    to_a.copy_delay_ms
+        .store(0, std::sync::atomic::Ordering::Relaxed);
     sleep(Duration::from_secs(6)).await;
     assert_eq!(
         (live_copies(&leader, "gone"), live_copies(a, "gone")),
         (0, 0),
         "a late copy brought a deleted row back"
     );
-    assert_eq!(leader.get_stray_from("mail", "gone", &[]).await.unwrap(), None);
+    assert_eq!(
+        leader.get_stray_from("mail", "gone", &[]).await.unwrap(),
+        None
+    );
     for n in [z, a, &leader] {
         n.stop().await.unwrap();
     }
@@ -6432,7 +6543,9 @@ async fn a_removed_node_counts_the_members_of_now() {
     let mut cfg = leader.0.cfg.clone();
     cfg.node.id = "d".into();
     cfg.node.data_dir = dir.path().join("d");
-    let d = Node::join(cfg.clone(), &authorize(&cfg, &leader)).await.unwrap();
+    let d = Node::join(cfg.clone(), &authorize(&cfg, &leader))
+        .await
+        .unwrap();
     let voter = |n: &Node| {
         leader
             .0
@@ -6470,7 +6583,10 @@ async fn a_removed_node_counts_the_members_of_now() {
         .await
         .unwrap();
     }
-    assert!(!z.0.links.store.roster().peers.contains_key(&d.id()), "z knows d already");
+    assert!(
+        !z.0.links.store.roster().peers.contains_key(&d.id()),
+        "z knows d already"
+    );
     // Within its window z asks for the members of now, as each of its attempts does.
     z.refresh_removed_roster().await;
     assert!(
@@ -6557,11 +6673,12 @@ async fn custody_is_taken_only_within_the_return_window() {
     roster.age_removals(23 * 3600 + 60);
     a.0.links.store.seed(roster, None).unwrap();
     let taken = a.salvage(&z.0.peer.key, records).await;
-    assert!(
-        taken.as_ref().is_err_and(is_too_late),
-        "{taken:?}"
+    assert!(taken.as_ref().is_err_and(is_too_late), "{taken:?}");
+    assert_eq!(
+        live_copies(a, "late"),
+        0,
+        "took a row in after the window closed"
     );
-    assert_eq!(live_copies(a, "late"), 0, "took a row in after the window closed");
     for n in [z, a, &leader] {
         n.stop().await.unwrap();
     }
@@ -6694,7 +6811,11 @@ async fn a_start_after_removal_hands_over_the_rows_not_handed_over() {
     // It starts only to hand them over: it confirms nothing, and says so once they are with the members.
     let back = Node::start(cfg.clone()).await.unwrap();
     assert!(back.leaving());
-    assert!(back.put_stray("mail", test_row("late"), &["z"]).await.is_err());
+    assert!(
+        back.put_stray("mail", test_row("late"), &["z"])
+            .await
+            .is_err()
+    );
     timeout(Duration::from_secs(15), async {
         while leader
             .get_stray_from("mail", "only-1", &[])
@@ -7640,7 +7761,11 @@ async fn a_read_barrier_asks_nothing_of_a_leader_the_detector_holds_unreachable(
     })
     .await
     .expect("the detector never held the cut-off leader unreachable");
-    assert_eq!(asking.leader(), Some(leader.id()), "elected before the test began");
+    assert_eq!(
+        asking.leader(),
+        Some(leader.id()),
+        "elected before the test began"
+    );
     let link = asking.0.links.get(leader.id()).unwrap();
     let before = link.read_asks.load(std::sync::atomic::Ordering::Relaxed);
     let _ = timeout(Duration::from_secs(8), asking.read_barrier()).await;
@@ -7666,7 +7791,8 @@ async fn read_barriers_recover_from_a_slow_spell_under_steady_load() {
     .expect("no read point before the test began");
     let link = far.0.links.get(leader.id()).unwrap();
     // A slow spell: each read index takes longer than a caller waits (as through an election).
-    link.read_delay_ms.store(6000, std::sync::atomic::Ordering::Relaxed);
+    link.read_delay_ms
+        .store(6000, std::sync::atomic::Ordering::Relaxed);
     let began = Instant::now();
     let results = Arc::new(Mutex::new(Vec::new()));
     // Steady load, as a hub's posts: a barrier every 10 ms.
@@ -7674,7 +7800,8 @@ async fn read_barriers_recover_from_a_slow_spell_under_steady_load() {
     while began.elapsed() < Duration::from_secs(16) {
         if began.elapsed() >= Duration::from_secs(4) {
             // Then a far but working leader: 300 ms for each read index.
-            link.read_delay_ms.store(300, std::sync::atomic::Ordering::Relaxed);
+            link.read_delay_ms
+                .store(300, std::sync::atomic::Ordering::Relaxed);
         }
         let (far, results) = (far.clone(), results.clone());
         callers.push(tokio::spawn(async move {
@@ -7786,7 +7913,11 @@ async fn a_write_is_not_sent_to_a_leader_the_detector_holds_unreachable() {
     })
     .await
     .expect("the detector never held the cut-off leader unreachable");
-    assert_eq!(asking.leader(), Some(leader.id()), "elected before the test began");
+    assert_eq!(
+        asking.leader(),
+        Some(leader.id()),
+        "elected before the test began"
+    );
     let started = Instant::now();
     let written = asking.execute_synced("INSERT INTO t VALUES(1)", &[]).await;
     let took = started.elapsed();
@@ -7928,13 +8059,21 @@ async fn a_removed_leader_whose_removal_answer_is_lost_is_not_said_to_be_unsent(
         .unwrap();
     // Whoever takes over removes the old leader, then the connection breaks before its answer leaves.
     for f in &followers {
-        rpc::HOLD_REMOVE_ANSWERS.lock().unwrap().insert(f.id(), false);
+        rpc::HOLD_REMOVE_ANSWERS
+            .lock()
+            .unwrap()
+            .insert(f.id(), false);
     }
     let asking = followers.last().unwrap().clone();
     let name = leader.0.peer.name.clone();
     let removal = tokio::spawn(async move { asking.remove(&name).await });
     timeout(Duration::from_secs(40), async {
-        while !rpc::HOLD_REMOVE_ANSWERS.lock().unwrap().values().any(|held| *held) {
+        while !rpc::HOLD_REMOVE_ANSWERS
+            .lock()
+            .unwrap()
+            .values()
+            .any(|held| *held)
+        {
             sleep(Duration::from_millis(20)).await;
         }
     })
@@ -7978,7 +8117,10 @@ fn learner_of(leader: &Node, followers: &[Node]) -> (usize, Config, u64) {
         .membership()
         .voter_ids()
         .collect();
-    let i = followers.iter().position(|f| !voters.contains(&f.id())).unwrap();
+    let i = followers
+        .iter()
+        .position(|f| !voters.contains(&f.id()))
+        .unwrap();
     let mut cfg = followers[i].0.cfg.clone();
     cfg.node.listen = followers[i].0.peer.addr;
     let generation = leader
@@ -8002,7 +8144,11 @@ async fn a_removed_key_never_joins_again_even_with_a_fresh_authorization() {
         .await
         .map(|_| ())
         .expect_err("a removed data dir joined again");
-    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{refused}"
+    );
     // Its key in an empty data dir, with a fresh authorization the operator signed for it: the members refuse it.
     let mut fresh = cfg.clone();
     fresh.node.data_dir = dir.path().join("z-again");
@@ -8021,7 +8167,11 @@ async fn a_removed_key_never_joins_again_even_with_a_fresh_authorization() {
     .expect("join hangs")
     .map(|_| ())
     .expect_err("a removed key joined again");
-    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{refused}"
+    );
     // Nor through the leader directly (as a member that took the TLS handshake would ask it).
     let (mut peer, _) = join_request("z");
     peer.key = followers[i].0.peer.key.clone();
@@ -8035,7 +8185,11 @@ async fn a_removed_key_never_joins_again_even_with_a_fresh_authorization() {
         .await
         .map(|_| ())
         .expect_err("the leader admitted a removed key");
-    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{refused}"
+    );
     assert!(refused.to_string().contains("was a member"), "{refused}");
     assert!(!leader.0.links.store.roster().peers.contains_key(&z));
     // A repeated remove finds nothing to remove.
@@ -8122,7 +8276,10 @@ async fn the_upgrade_check_names_what_keeps_the_mesh_from_an_update() {
     })
     .await
     .unwrap();
-    assert_eq!(alone.upgrade_blockers().await.unwrap(), Vec::<String>::new());
+    assert_eq!(
+        alone.upgrade_blockers().await.unwrap(),
+        Vec::<String>::new()
+    );
     alone.stop().await.unwrap();
     let (_dir, leader, followers) = wan_cluster().await;
     let has = |why: &[String], what: &str| why.iter().any(|w| w.contains(what));
@@ -8134,12 +8291,18 @@ async fn the_upgrade_check_names_what_keeps_the_mesh_from_an_update() {
     let x = &followers[1];
     leader.retire_member(x.id()).await.unwrap();
     let why = followers[0].upgrade_blockers().await.unwrap();
-    assert!(has(&why, &format!("(id {}, generation 0) is retired", x.id())), "{why:?}");
+    assert!(
+        has(&why, &format!("(id {}, generation 0) is retired", x.id())),
+        "{why:?}"
+    );
     // Removed: it may still hand over.
     leader.remove_id(x.id(), 0).await.unwrap();
     let why = leader.upgrade_blockers().await.unwrap();
     assert!(!has(&why, "retired"), "{why:?}");
-    assert!(has(&why, &format!("node {} was removed 0 h ago", x.id())), "{why:?}");
+    assert!(
+        has(&why, &format!("node {} was removed 0 h ago", x.id())),
+        "{why:?}"
+    );
     for n in [&followers[0], &leader] {
         n.stop().await.unwrap();
     }
@@ -8225,7 +8388,9 @@ async fn the_idempotent_write_of_the_spec_runs_once() {
         ])
     };
     // SPEC: the id first, with INSERT OR ABORT; the second run fails on it and changes nothing.
-    run("INSERT OR ABORT INTO ops(id) VALUES('op-1')").await.unwrap();
+    run("INSERT OR ABORT INTO ops(id) VALUES('op-1')")
+        .await
+        .unwrap();
     let Err(again) = run("INSERT OR ABORT INTO ops(id) VALUES('op-1')").await else {
         panic!("the same write ran twice");
     };
@@ -8270,7 +8435,13 @@ async fn a_join_is_taken_through_a_member_that_does_not_lead() {
     let token = authorize(&joiner_config(&dir, &leader), &leader);
     // Another voter leads now; the member the authorization names follows.
     let next = &followers[0];
-    leader.0.raft.trigger().transfer_leader(next.id()).await.unwrap();
+    leader
+        .0
+        .raft
+        .trigger()
+        .transfer_leader(next.id())
+        .await
+        .unwrap();
     timeout(Duration::from_secs(15), async {
         while next.leader() != Some(next.id()) || leader.leader() != Some(next.id()) {
             sleep(Duration::from_millis(20)).await;
@@ -8295,7 +8466,11 @@ async fn a_join_is_taken_through_a_member_that_does_not_lead() {
         .expect("hangs")
         .map(|_| ())
         .unwrap_err();
-    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{refused}"
+    );
     for n in followers.iter().chain([&leader, &joined]) {
         n.stop().await.unwrap();
     }
@@ -8315,16 +8490,28 @@ async fn a_join_without_a_valid_authorization_is_refused_for_good() {
         .unwrap();
     for (what, authorization) in [
         // Expired by the members' clocks (an hour ago).
-        ("expired", grant(&key, "joiner", &leader, crate::auth::now() - 3600)),
-        ("for another key", grant(&[9; 32], "joiner", &leader, crate::auth::now() + 3600)),
-        ("for another name", grant(&key, "other", &leader, crate::auth::now() + 3600)),
+        (
+            "expired",
+            grant(&key, "joiner", &leader, crate::auth::now() - 3600),
+        ),
+        (
+            "for another key",
+            grant(&[9; 32], "joiner", &leader, crate::auth::now() + 3600),
+        ),
+        (
+            "for another name",
+            grant(&key, "other", &leader, crate::auth::now() + 3600),
+        ),
         ("by an operator key no node pins", unpinned),
     ] {
-        let refused = timeout(Duration::from_secs(20), Node::join(cfg.clone(), &authorization))
-            .await
-            .expect("hangs")
-            .map(|_| ())
-            .unwrap_err();
+        let refused = timeout(
+            Duration::from_secs(20),
+            Node::join(cfg.clone(), &authorization),
+        )
+        .await
+        .expect("hangs")
+        .map(|_| ())
+        .unwrap_err();
         assert_eq!(
             refused.kind(),
             std::io::ErrorKind::PermissionDenied,
@@ -8354,25 +8541,50 @@ async fn a_join_without_a_valid_authorization_is_refused_for_good() {
     let (_, request, _) = raw_join(dir.path(), "bare", &leader);
     let bare = crate::auth::Identity::open(&dir.path().join("bare.key")).unwrap();
     let error = refused(bare, request.clone()).await;
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
     // Another key's authorization in its certificate, and the request of that key: refused in the handshake too.
     let thief = crate::auth::Identity::create(&dir.path().join("thief.key")).unwrap();
-    let error = refused(thief.with_authorization(&request.3).unwrap(), request.clone()).await;
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    let error = refused(
+        thief.with_authorization(&request.3).unwrap(),
+        request.clone(),
+    )
+    .await;
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
     // Refusals the joiner does not make itself, from a request sent past its own checks: the authorization is for
     // another name (the handshake takes it, the key matches), or the record was changed after it was signed.
     let (_, request, _) = raw_join(dir.path(), "named", &leader);
     let named = crate::auth::Identity::open(&dir.path().join("named.key")).unwrap();
-    let other_name = grant(&request.0.key, "someone-else", &leader, crate::auth::now() + 3600);
+    let other_name = grant(
+        &request.0.key,
+        "someone-else",
+        &leader,
+        crate::auth::now() + 3600,
+    );
     let mut wrong_name = request.clone();
     wrong_name.3 = other_name.clone();
     let error = refused(named.with_authorization(&other_name).unwrap(), wrong_name).await;
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
     assert!(error.to_string().contains("for name"), "{error}");
     let mut tampered = request.clone();
     tampered.0.addr = "127.0.0.1:3".parse().unwrap();
     let error = refused(named.with_authorization(&request.3).unwrap(), tampered).await;
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
     assert!(error.to_string().contains("identity mismatch"), "{error}");
     assert!(
         !leader
@@ -8445,7 +8657,13 @@ async fn a_wiped_voter_retrying_its_join_at_a_new_leader_is_refused() {
     )
     .unwrap();
     // Another voter leads now, and has not heard the node run.
-    leader.0.raft.trigger().transfer_leader(a.id()).await.unwrap();
+    leader
+        .0
+        .raft
+        .trigger()
+        .transfer_leader(a.id())
+        .await
+        .unwrap();
     timeout(Duration::from_secs(15), async {
         while a.leader() != Some(a.id()) || leader.leader() != Some(a.id()) {
             sleep(Duration::from_millis(20)).await;
@@ -8466,7 +8684,11 @@ async fn a_wiped_voter_retrying_its_join_at_a_new_leader_is_refused() {
         }
         Err(e) => e,
     };
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
     assert!(error.to_string().contains("was a member"), "{error}");
     for n in [a, &leader] {
         n.stop().await.unwrap();
@@ -8481,8 +8703,11 @@ async fn a_join_refused_by_one_member_it_names_tries_the_next() {
     let fast = &followers[0];
     let mut unpinned = fast.0.cfg.clone();
     unpinned.node.listen = fast.0.peer.addr;
-    unpinned.cluster.operator_keys =
-        vec![crate::auth::OperatorKey::from_seed(&[9; crate::auth::SEED_LEN]).unwrap().pin()];
+    unpinned.cluster.operator_keys = vec![
+        crate::auth::OperatorKey::from_seed(&[9; crate::auth::SEED_LEN])
+            .unwrap()
+            .pin(),
+    ];
     fast.stop().await.unwrap();
     let fast = Node::start(unpinned).await.unwrap();
     let cfg = joiner_config(&dir, &leader);
@@ -8504,12 +8729,19 @@ async fn a_join_refused_by_one_member_it_names_tries_the_next() {
             .unwrap()
     };
     // Through that member alone: refused for good.
-    let refused = timeout(Duration::from_secs(30), Node::join(cfg.clone(), &grant(vec![fast.contact()])))
-        .await
-        .expect("join hangs")
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    let refused = timeout(
+        Duration::from_secs(30),
+        Node::join(cfg.clone(), &grant(vec![fast.contact()])),
+    )
+    .await
+    .expect("join hangs")
+    .map(|_| ())
+    .unwrap_err();
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{refused}"
+    );
     // Naming it first and the leader second: joined.
     let joined = timeout(
         Duration::from_secs(30),
@@ -8586,11 +8818,16 @@ async fn a_node_that_finds_it_is_an_older_copy_says_why_it_stopped() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_behind_on_a_removal_does_not_let_the_removed_node_start() {
-    let (_dir, leader, followers) =
-        wan_cluster_configured(&["fast", "slow"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let (_dir, leader, followers) = wan_cluster_configured(
+        &["fast", "slow"],
+        "[tables.mail]\ntype='stray'\nparity.nodes=1",
+    )
+    .await;
     let (behind, z) = (&followers[0], &followers[1]);
     // A row only it holds: start must say that it was not handed over.
-    z.put_stray("mail", test_row("only"), &["slow"]).await.unwrap();
+    z.put_stray("mail", test_row("only"), &["slow"])
+        .await
+        .unwrap();
     let mut cfg = z.0.cfg.clone();
     cfg.node.listen = z.0.peer.addr;
     let listed = (*leader.0.links.store.roster()).clone();
@@ -8607,7 +8844,11 @@ async fn a_member_behind_on_a_removal_does_not_let_the_removed_node_start() {
         .await
         .unwrap_or_else(|e| panic!("a removed node with a row no member has did not start: {e}"));
     assert!(back.leaving(), "a removed node started as a member");
-    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
     back.stop().await.unwrap();
     behind.stop().await.unwrap();
     leader.stop().await.unwrap();
@@ -8655,14 +8896,20 @@ async fn an_operator_key_is_replaced_by_the_pins_in_the_config() {
         c
     };
     let a_cfg = member_cfg("a");
-    let a = Node::join(a_cfg.clone(), &signed(old, &a_cfg, &leader)).await.unwrap();
+    let a = Node::join(a_cfg.clone(), &signed(old, &a_cfg, &leader))
+        .await
+        .unwrap();
     // The new key is not pinned yet.
     let b_cfg = member_cfg("b");
     let early = Node::join(b_cfg.clone(), &signed(&new, &b_cfg, &leader))
         .await
         .map(|_| ())
         .unwrap_err();
-    assert_eq!(early.kind(), std::io::ErrorKind::PermissionDenied, "{early}");
+    assert_eq!(
+        early.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{early}"
+    );
     // Rotated: every node's config pins the new key only, and each node starts again with it.
     let pins = vec![new.pin()];
     let mut restarted = Vec::new();
@@ -8686,7 +8933,11 @@ async fn an_operator_key_is_replaced_by_the_pins_in_the_config() {
         .await
         .map(|_| ())
         .unwrap_err();
-    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{refused}"
+    );
     // The joiner pins the old key, the members do not: refused by them, in the TLS handshake.
     let mut stale = member_cfg("d");
     stale.cluster.operator_keys = vec![old.pin()];
@@ -8694,7 +8945,11 @@ async fn an_operator_key_is_replaced_by_the_pins_in_the_config() {
         .await
         .map(|_| ())
         .unwrap_err();
-    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{refused}"
+    );
     let b = Node::join(b_cfg.clone(), &signed(&new, &b_cfg, &a))
         .await
         .unwrap_or_else(|e| panic!("the new operator key's authorization was refused: {e}"));
@@ -8717,7 +8972,9 @@ fn what_a_join_and_an_admission_weigh() {
         zone: "eu".into(),
         id: crate::auth::node_id(&key),
         name: format!("hub-{i:03}"),
-        addr: format!("10.0.{}.{}:7400", i / 250, i % 250).parse().unwrap(),
+        addr: format!("10.0.{}.{}:7400", i / 250, i % 250)
+            .parse()
+            .unwrap(),
         key,
         role: Default::default(),
         markers: Vec::new(),
@@ -8759,7 +9016,9 @@ fn what_a_join_and_an_admission_weigh() {
     let mut roster = Roster::default();
     for i in 0..100u64 {
         roster.register(peer(i, crate::auth::hash(&i.to_le_bytes())));
-        roster.removed.insert(crate::auth::hash(&(i + 1000).to_le_bytes()));
+        roster
+            .removed
+            .insert(crate::auth::hash(&(i + 1000).to_le_bytes()));
     }
     let members = crate::codec::to_vec(&roster).unwrap().len();
     let text = authorization.to_text().unwrap().len();
@@ -8779,11 +9038,19 @@ async fn start_and_found_say_when_the_data_dir_can_never_do_it() {
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.data_dir = dir.path().join("empty");
     let error = Node::start(cfg.clone()).await.map(|_| ()).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
     let founded = Node::found(cfg.clone()).await.unwrap();
     founded.stop().await.unwrap();
     let error = Node::found(cfg).await.map(|_| ()).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8867,7 +9134,8 @@ async fn a_snapshot_that_arrives_after_the_node_learned_it_is_an_older_copy_is_n
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_snapshot_already_handed_to_raft_is_not_installed_once_the_node_learns_it_is_an_older_copy() {
+async fn a_snapshot_already_handed_to_raft_is_not_installed_once_the_node_learns_it_is_an_older_copy()
+ {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("");
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
@@ -9248,9 +9516,15 @@ async fn a_write_of_a_group_is_not_failed_by_an_earlier_write_that_did_not_commi
     .expect("the first write was not proposed");
     // The first never commits: Raft stops under it.
     leader.0.raft.shutdown().await.unwrap();
-    let first = first.await.unwrap().expect_err("committed without a majority");
+    let first = first
+        .await
+        .unwrap()
+        .expect_err("committed without a majority");
     assert_eq!(first.kind(), std::io::ErrorKind::TimedOut, "{first}");
-    let second = second.await.unwrap().expect_err("committed without a majority");
+    let second = second
+        .await
+        .unwrap()
+        .expect_err("committed without a majority");
     assert!(
         !second.to_string().contains("UNIQUE"),
         "failed on a write that never committed: {second}"
@@ -9307,13 +9581,19 @@ async fn a_leader_that_stops_while_committing_says_the_outcome_is_unknown() {
     let (_dir, leader, followers) = wan_cluster().await;
     let (write, second) = proposed_on_a_cut_off_leader(&leader, &followers).await;
     leader.stop().await.unwrap();
-    let write = write.await.unwrap().expect_err("confirmed without a majority");
+    let write = write
+        .await
+        .unwrap()
+        .expect_err("confirmed without a majority");
     assert_eq!(
         write.kind(),
         std::io::ErrorKind::TimedOut,
         "a write that is in the log is said to be safe to send again: {write}"
     );
-    let second = second.await.unwrap().expect_err("confirmed without a majority");
+    let second = second
+        .await
+        .unwrap()
+        .expect_err("confirmed without a majority");
     assert_eq!(second.kind(), std::io::ErrorKind::TimedOut, "{second}");
     for n in followers.iter() {
         n.stop().await.unwrap();
@@ -9326,13 +9606,19 @@ async fn a_leader_whose_raft_stops_while_committing_says_the_outcome_is_unknown(
     let (write, second) = proposed_on_a_cut_off_leader(&leader, &followers).await;
     // Raft alone stops (as on a storage error), the node does not.
     leader.0.raft.shutdown().await.unwrap();
-    let write = write.await.unwrap().expect_err("confirmed without a majority");
+    let write = write
+        .await
+        .unwrap()
+        .expect_err("confirmed without a majority");
     assert_eq!(
         write.kind(),
         std::io::ErrorKind::TimedOut,
         "a write that is in the log is said to be safe to send again: {write}"
     );
-    let second = second.await.unwrap().expect_err("confirmed without a majority");
+    let second = second
+        .await
+        .unwrap()
+        .expect_err("confirmed without a majority");
     assert_eq!(second.kind(), std::io::ErrorKind::TimedOut, "{second}");
     let _ = leader.stop().await;
     for n in followers.iter() {
@@ -11055,7 +11341,6 @@ async fn burst_of_concurrent_first_copies_groups_into_few_transactions() {
         "expected {N} concurrent puts to group into few transactions, got {burst_commits}"
     );
 
-
     let stored: i64 = node
         .connection()
         .unwrap()
@@ -11131,11 +11416,9 @@ async fn first_copy_callers_resolve_only_after_commit() {
     go_tx.send(()).unwrap();
     blocker.await.unwrap().unwrap();
 
-    tokio::task::spawn_blocking(move || {
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap()
-    })
-    .await
-    .unwrap();
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
     sleep(Duration::from_millis(30)).await;
     assert!(!committed.load(Ordering::SeqCst));
     assert!(
@@ -11228,7 +11511,6 @@ async fn failing_group_commit_fails_all_callers_of_that_batch() {
     }
     assert_eq!(failed_commits.load(Ordering::SeqCst), 1);
 
-
     let stored: i64 = node
         .connection()
         .unwrap()
@@ -11252,10 +11534,16 @@ async fn verifying_cluster(verify: crate::config::Verify) -> (tempfile::TempDir,
     // authorization of its own (`apply_grant` on itself); then every node starts again with `verify` as given.
     let (dir, leader, followers) = wan_cluster_of(&["fast", "slow"], test_config("")).await;
     let mut own = test_grant(crate::auth::now() + 3600);
-    (own.mesh, own.node, own.name) =
-        (leader.0.cfg.cluster.mesh.clone(), leader.0.peer.key.clone(), leader.0.peer.name.clone());
+    (own.mesh, own.node, own.name) = (
+        leader.0.cfg.cluster.mesh.clone(),
+        leader.0.peer.key.clone(),
+        leader.0.peer.name.clone(),
+    );
     own.issued = crate::auth::now();
-    leader.apply_grant(&crate::auth::testing::operator().authorize(&own).unwrap()).await.unwrap();
+    leader
+        .apply_grant(&crate::auth::testing::operator().authorize(&own).unwrap())
+        .await
+        .unwrap();
     let mut configs = Vec::new();
     for n in [&leader].into_iter().chain(followers.iter()) {
         let mut c = n.0.cfg.clone();
@@ -11369,7 +11657,9 @@ async fn a_key_no_operator_authorized_is_not_taken_though_the_leader_logged_it()
     cfg.node.id = "late".into();
     cfg.node.data_dir = dir.path().join("late");
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
-    let late = Node::join(cfg.clone(), &authorize(&cfg, &followers[0])).await.unwrap();
+    let late = Node::join(cfg.clone(), &authorize(&cfg, &followers[0]))
+        .await
+        .unwrap();
     timeout(Duration::from_secs(10), async {
         while !late.0.links.store.roster().peers.contains_key(&peer.id) {
             sleep(Duration::from_millis(25)).await;
@@ -11377,8 +11667,14 @@ async fn a_key_no_operator_authorized_is_not_taken_though_the_leader_logged_it()
     })
     .await
     .expect("the joiner lists the rogue");
-    assert!(!takes_call_from(&late, &rogue).await, "taken by a node that joined after");
-    assert!(takes_call_from(&late, &leader.0.links.identity).await, "the founder, with its own authorization");
+    assert!(
+        !takes_call_from(&late, &rogue).await,
+        "taken by a node that joined after"
+    );
+    assert!(
+        takes_call_from(&late, &leader.0.links.identity).await,
+        "the founder, with its own authorization"
+    );
     late.stop().await.unwrap();
     // Shown an authorization of the pinned operator for its key and name, it would be: what an operator let in.
     assert!(
@@ -11391,7 +11687,11 @@ async fn a_key_no_operator_authorized_is_not_taken_though_the_leader_logged_it()
     assert!(takes_call_from(&followers[0], &followers[1].0.links.identity).await);
     // Every refusal counted too, as the admin shows it.
     for n in followers.iter().chain([&leader]) {
-        assert!(n.verify_enforced() && n.verify_warnings() > 0, "{}: refusals not counted", n.0.peer.name);
+        assert!(
+            n.verify_enforced() && n.verify_warnings() > 0,
+            "{}: refusals not counted",
+            n.0.peer.name
+        );
     }
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
@@ -11467,17 +11767,31 @@ async fn with_verify_warn_what_does_not_check_is_taken_and_counted() {
     let (dir, leader, followers) = verifying_cluster(crate::config::Verify::Warn).await;
     all_in_raft(&leader, &followers).await;
     // Every member with its authorization now (the founder's given it, as the operator's step): nothing counts.
-    let counted = |nodes: &[&Node]| nodes.iter().map(|n| n.verify_warnings()).collect::<Vec<_>>();
+    let counted = |nodes: &[&Node]| {
+        nodes
+            .iter()
+            .map(|n| n.verify_warnings())
+            .collect::<Vec<_>>()
+    };
     let all: Vec<&Node> = followers.iter().chain([&leader]).collect();
     let calm = counted(&all);
-    leader.execute_synced("CREATE TABLE calm(id INTEGER PRIMARY KEY)", &[]).await.unwrap();
+    leader
+        .execute_synced("CREATE TABLE calm(id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
     for n in &followers {
-        n.execute_synced("INSERT INTO calm DEFAULT VALUES", &[]).await.unwrap();
+        n.execute_synced("INSERT INTO calm DEFAULT VALUES", &[])
+            .await
+            .unwrap();
     }
     assert_eq!(counted(&all), calm, "counted in a mesh where nobody lies");
     let (rogue, peer) = rogue_member(dir.path(), "rogue");
     leader
-        .admit(peer.clone(), b"no authorization".to_vec(), test_grant(crate::auth::now() + 3600))
+        .admit(
+            peer.clone(),
+            b"no authorization".to_vec(),
+            test_grant(crate::auth::now() + 3600),
+        )
         .await
         .unwrap();
     let member = &followers[0];
@@ -11489,7 +11803,10 @@ async fn with_verify_warn_what_does_not_check_is_taken_and_counted() {
     .await
     .unwrap();
     let before = member.verify_warnings();
-    assert!(takes_call_from(member, &rogue).await, "refused although verify = \"warn\"");
+    assert!(
+        takes_call_from(member, &rogue).await,
+        "refused although verify = \"warn\""
+    );
     assert!(member.verify_warnings() > before, "not counted");
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();

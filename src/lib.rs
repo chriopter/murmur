@@ -14,8 +14,8 @@ pub mod stray;
 mod synchronized;
 mod value;
 pub use auth::{
-    Authorization, Contact, Grant, OperatorKey, from_hex, key_id_hex, new_node_key, new_operator_key,
-    node_key_id,
+    Authorization, Contact, Grant, OperatorKey, from_hex, key_id_hex, new_node_key,
+    new_operator_key, node_key_id,
 };
 pub use config::{
     ClusterConfig, Config, NodeConfig, Parity, Peer, Role, SchemaSource, Table, TableDefault,

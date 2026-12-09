@@ -16,9 +16,7 @@
 use crate::{Peer, Result, err, refused, synchronized::Store};
 use aws_lc_rs::{
     digest::{SHA256, digest},
-    signature::{
-        KeyPair as _, ML_DSA_87, ML_DSA_87_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
-    },
+    signature::{KeyPair as _, ML_DSA_87, ML_DSA_87_SIGNING, PqdsaKeyPair, UnparsedPublicKey},
 };
 use rcgen::{CertificateParams, CustomExtension, PKCS_ML_DSA_87};
 use rustls::{
@@ -169,10 +167,12 @@ impl Identity {
         let key = CertSigner(&pair);
         let mut params = CertificateParams::new(vec!["murmur".into()]).map_err(err)?;
         if let Some(a) = authorization {
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                AUTHORIZATION_OID,
-                crate::codec::to_vec(a)?,
-            ));
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    AUTHORIZATION_OID,
+                    crate::codec::to_vec(a)?,
+                ));
         }
         let cert = params.self_signed(&key).map_err(err)?.der().clone();
         Ok(Self {
@@ -212,7 +212,11 @@ impl Identity {
     }
     /// Sign a member record (a join, an admission).
     pub fn sign(&self, p: &Peer) -> Result<Vec<u8>> {
-        sign_with(&self.pair, PEER_CONTEXT, &serde_json::to_vec(p).map_err(err)?)
+        sign_with(
+            &self.pair,
+            PEER_CONTEXT,
+            &serde_json::to_vec(p).map_err(err)?,
+        )
     }
     pub fn client(&self, key: &[u8]) -> Result<Arc<ClientConfig>> {
         let mut c = ClientConfig::builder_with_provider(provider())
@@ -311,8 +315,7 @@ pub fn public(cert: &CertificateDer<'_>) -> Result<Vec<u8>> {
 }
 // The operator authorization a joiner's certificate carries, if any.
 fn certificate_authorization(cert: &CertificateDer<'_>) -> Option<Authorization> {
-    let (_, cert) =
-        x509_parser::certificate::X509Certificate::from_der(cert.as_ref()).ok()?;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert.as_ref()).ok()?;
     let ext = cert
         .extensions()
         .iter()
@@ -389,7 +392,8 @@ impl Authorization {
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(text.trim())
             .map_err(|e| refused(format!("not a join authorization: {e}")))?;
-        crate::codec::from_slice(&bytes).map_err(|e| refused(format!("not a join authorization: {e}")))
+        crate::codec::from_slice(&bytes)
+            .map_err(|e| refused(format!("not a join authorization: {e}")))
     }
     /// The grant, if an operator key pinned in `trust` signed it for this mesh. Expiry is not checked here.
     pub(crate) fn verify(&self, trust: &Trust) -> Result<Grant> {
@@ -461,7 +465,9 @@ impl OperatorKey {
     }
     /// From the text of an operator key file (the seed in hex).
     pub fn from_text(text: &str) -> Result<Self> {
-        Self::from_seed(&from_hex(text).map_err(|_| err("an operator key file holds the seed in hex"))?)
+        Self::from_seed(
+            &from_hex(text).map_err(|_| err("an operator key file holds the seed in hex"))?,
+        )
     }
     pub fn public_key(&self) -> Vec<u8> {
         self.pair.public_key().as_ref().to_vec()
@@ -510,17 +516,26 @@ enum Verifier {
 /// admit any key, and the others would take it. With `verify = "warn"` one without is taken, logged and counted.
 fn vouched(store: &Store, trust: &Trust, cert: &CertificateDer<'_>, key: &[u8]) -> bool {
     let roster = store.roster();
-    let name = roster.peers.values().find(|p| p.key == key).map(|p| p.name.clone());
+    let name = roster
+        .peers
+        .values()
+        .find(|p| p.key == key)
+        .map(|p| p.name.clone());
     let shown = certificate_authorization(cert).map(|a| a.verify(trust));
     let why = match shown {
-        Some(Ok(g)) if g.node == key && name.as_ref().is_none_or(|name| g.name == *name) => return true,
+        Some(Ok(g)) if g.node == key && name.as_ref().is_none_or(|name| g.name == *name) => {
+            return true;
+        }
         Some(Ok(_)) => "shows an operator authorization for another key or name",
-        Some(Err(_)) => "shows an operator authorization not signed by an operator key pinned here for this mesh",
+        Some(Err(_)) => {
+            "shows an operator authorization not signed by an operator key pinned here for this mesh"
+        }
         None => "shows no operator authorization",
     };
     !store.verify.refuses(format_args!(
         "member {} ({}) {why}",
-        name.as_deref().unwrap_or("removed or not in the member list"),
+        name.as_deref()
+            .unwrap_or("removed or not in the member list"),
         hex(key)
     ))
 }
@@ -703,11 +718,19 @@ fn a_member_accepts_only_member_keys_and_authorized_joiners_before_expiry() {
         issued: 0,
     };
     let authorized = joiner
-        .with_authorization(&testing::operator().authorize(&grant(joiner.key(), 100)).unwrap())
+        .with_authorization(
+            &testing::operator()
+                .authorize(&grant(joiner.key(), 100))
+                .unwrap(),
+        )
         .unwrap();
     // An authorization for another key, shown by the stranger.
     let borrowed = stranger
-        .with_authorization(&testing::operator().authorize(&grant(joiner.key(), 100)).unwrap())
+        .with_authorization(
+            &testing::operator()
+                .authorize(&grant(joiner.key(), 100))
+                .unwrap(),
+        )
         .unwrap();
     // Signed by a key the mesh does not pin.
     let other = OperatorKey::from_seed(&[9; SEED_LEN]).unwrap();
@@ -726,10 +749,22 @@ fn a_member_accepts_only_member_keys_and_authorized_joiners_before_expiry() {
     };
     assert!(at(&member, 1_000_000));
     assert!(at(&authorized, 99));
-    assert!(!at(&authorized, 100), "an expired authorization still admits");
-    assert!(!at(&joiner, 99), "a joiner without authorization was accepted");
-    assert!(!at(&borrowed, 99), "an authorization for another key was accepted");
-    assert!(!at(&unpinned, 99), "an operator key the mesh does not pin was trusted");
+    assert!(
+        !at(&authorized, 100),
+        "an expired authorization still admits"
+    );
+    assert!(
+        !at(&joiner, 99),
+        "a joiner without authorization was accepted"
+    );
+    assert!(
+        !at(&borrowed, 99),
+        "an authorization for another key was accepted"
+    );
+    assert!(
+        !at(&unpinned, 99),
+        "an operator key the mesh does not pin was trusted"
+    );
     assert!(!at(&stranger, 99));
 }
 
@@ -761,17 +796,30 @@ fn keys_and_signatures_have_the_ml_dsa_87_sizes() {
     let made = Identity::create(&path).unwrap();
     assert_eq!(fs::read(&path).unwrap().len(), SEED_LEN);
     use std::os::unix::fs::PermissionsExt;
-    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     assert_eq!(Identity::open(&path).unwrap().key(), made.key());
-    assert!(Identity::create(&path).is_err(), "a key was made over another");
+    assert!(
+        Identity::create(&path).is_err(),
+        "a key was made over another"
+    );
     // Readable by others: refused until it is the owner's alone again.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(Identity::open(&path).err().unwrap().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        Identity::open(&path).err().unwrap().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(Identity::open(&path).is_ok());
     // An Ed25519 PKCS#8 file of Murmur before is refused, not taken.
     fs::write(dir.path().join("old.key"), [0u8; 83]).unwrap();
-    fs::set_permissions(dir.path().join("old.key"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(
+        dir.path().join("old.key"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     let old = Identity::open(&dir.path().join("old.key")).err().unwrap();
     assert_eq!(old.kind(), std::io::ErrorKind::PermissionDenied);
     // Sizes on the wire: a join certificate carries the authorization too.
@@ -839,7 +887,10 @@ fn an_authorization_admits_only_its_key_name_and_mesh_before_expiry() {
         issued: 0,
     })
     .unwrap();
-    assert!(forged.admits(&t, &key, "n", 99).is_err(), "a changed grant kept its signature");
+    assert!(
+        forged.admits(&t, &key, "n", 99).is_err(),
+        "a changed grant kept its signature"
+    );
     // A rotated operator key: the old pin gone, the new one there.
     let new = OperatorKey::from_seed(&[8; SEED_LEN]).unwrap();
     let rotated = Trust {
@@ -870,7 +921,10 @@ async fn handshake(
     store: Store,
     client: &Identity,
     groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
-) -> (std::result::Result<rustls::NamedGroup, String>, std::result::Result<(), String>) {
+) -> (
+    std::result::Result<rustls::NamedGroup, String>,
+    std::result::Result<(), String>,
+) {
     let acceptor = tokio_rustls::TlsAcceptor::from(server.server(store, testing::trust()).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -878,7 +932,11 @@ async fn handshake(
         let (tcp, _) = listener.accept().await.unwrap();
         let mut stream = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
         use tokio::io::AsyncWriteExt;
-        let group = stream.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+        let group = stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
         let version = stream.get_ref().1.protocol_version();
         let _ = stream.write_all(b"x").await;
         assert_eq!(version, Some(rustls::ProtocolVersion::TLSv1_3));
@@ -900,13 +958,19 @@ async fn handshake(
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let connected = async {
         let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
-            .connect(rustls::pki_types::ServerName::try_from("murmur").unwrap(), tcp)
+            .connect(
+                rustls::pki_types::ServerName::try_from("murmur").unwrap(),
+                tcp,
+            )
             .await
             .map_err(|e| e.to_string())?;
         // A refused client certificate shows only on the first read.
         use tokio::io::AsyncReadExt;
         let mut byte = [0u8; 1];
-        stream.read_exact(&mut byte).await.map_err(|e| e.to_string())?;
+        stream
+            .read_exact(&mut byte)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(())
     };
     let client = tokio::time::timeout(std::time::Duration::from_secs(10), connected)
@@ -937,8 +1001,13 @@ async fn nodes_speak_only_tls_1_3_with_ml_kem_1024_and_ml_dsa_87_member_keys() {
     }
     store.seed(roster, None).unwrap();
     // A member, as Murmur's own client offers: ML-KEM-1024 and nothing else, agreed.
-    let (server_side, client_side) =
-        handshake(&server, store.clone(), &member, provider().kx_groups.clone()).await;
+    let (server_side, client_side) = handshake(
+        &server,
+        store.clone(),
+        &member,
+        provider().kx_groups.clone(),
+    )
+    .await;
     assert_eq!(server_side, Ok(rustls::NamedGroup::MLKEM1024));
     assert_eq!(client_side, Ok(()));
     assert_eq!(provider().kx_groups.len(), 1);
@@ -947,7 +1016,11 @@ async fn nodes_speak_only_tls_1_3_with_ml_kem_1024_and_ml_dsa_87_member_keys() {
         &server,
         store.clone(),
         &member,
-        vec![kx_group::X25519, kx_group::X25519MLKEM768, kx_group::MLKEM1024],
+        vec![
+            kx_group::X25519,
+            kx_group::X25519MLKEM768,
+            kx_group::MLKEM1024,
+        ],
     )
     .await;
     assert_eq!(server_side, Ok(rustls::NamedGroup::MLKEM1024));
@@ -959,11 +1032,19 @@ async fn nodes_speak_only_tls_1_3_with_ml_kem_1024_and_ml_dsa_87_member_keys() {
     ] {
         let names: Vec<_> = groups.iter().map(|g| g.name()).collect();
         let (server_side, client_side) = handshake(&server, store.clone(), &member, groups).await;
-        assert!(server_side.is_err() && client_side.is_err(), "{names:?} was spoken");
+        assert!(
+            server_side.is_err() && client_side.is_err(),
+            "{names:?} was spoken"
+        );
     }
     // An ML-DSA-87 key that is no member, without an authorization: refused.
-    let (server_side, client_side) =
-        handshake(&server, store.clone(), &stranger, provider().kx_groups.clone()).await;
+    let (server_side, client_side) = handshake(
+        &server,
+        store.clone(),
+        &stranger,
+        provider().kx_groups.clone(),
+    )
+    .await;
     assert!(server_side.is_err(), "a key that is no member was accepted");
     assert!(client_side.is_err());
     // A client pinned to another key does not take the member's certificate.
@@ -980,7 +1061,10 @@ async fn nodes_speak_only_tls_1_3_with_ml_kem_1024_and_ml_dsa_87_member_keys() {
             .is_err()
     );
     // Only ML-DSA-87 signatures are offered or taken in the handshake.
-    assert_eq!(ServerCertVerifier::supported_verify_schemes(&verifier), vec![SignatureScheme::ML_DSA_87]);
+    assert_eq!(
+        ServerCertVerifier::supported_verify_schemes(&verifier),
+        vec![SignatureScheme::ML_DSA_87]
+    );
 }
 
 #[test]
@@ -1077,7 +1161,10 @@ async fn what_a_handshake_costs() {
             let first = std::time::Instant::now();
             let tcp = tokio::net::TcpStream::connect(relay_addr).await.unwrap();
             let mut s = tokio_rustls::TlsConnector::from(config.clone())
-                .connect(rustls::pki_types::ServerName::try_from("murmur").unwrap(), tcp)
+                .connect(
+                    rustls::pki_types::ServerName::try_from("murmur").unwrap(),
+                    tcp,
+                )
                 .await
                 .unwrap();
             use tokio::io::AsyncReadExt;
@@ -1099,6 +1186,9 @@ async fn what_a_handshake_costs() {
             full_bytes.0, full_bytes.1, bytes.0, bytes.1
         );
         assert!(full_bytes.0 < 48 * 1024 && full_bytes.1 < 48 * 1024);
-        assert!(full_bytes.1 > 7 * 1024, "the server's certificate did not travel: {full_bytes:?}");
+        assert!(
+            full_bytes.1 > 7 * 1024,
+            "the server's certificate did not travel: {full_bytes:?}"
+        );
     }
 }

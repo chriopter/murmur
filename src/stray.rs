@@ -156,7 +156,6 @@ const RETURN_MAX: i64 = 12 * 60 * 60;
 pub(crate) const MAY_RETURN: i64 = 23 * 60 * 60;
 const REMOVAL_HOLD: i64 = 48 * 60 * 60;
 
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lane {
     Repair = 0,
@@ -595,6 +594,13 @@ impl Target {
                 r.get(0)
             })
             .optional()
+            .map_err(err)
+    }
+    /// Rows waiting for a parity check or copy (`spread`): a full repair sweep puts every row here.
+    pub fn spread_len(&self) -> Result<u64> {
+        self.db
+            .query_row("SELECT count(*) FROM spread", [], |r| r.get::<_, i64>(0))
+            .map(|n| n as u64)
             .map_err(err)
     }
     pub fn pending_sweep(&self) -> Result<Option<Vec<u8>>> {
@@ -1471,8 +1477,11 @@ impl Target {
         )
         .map_err(err)?;
         for slot in left {
-            tx.execute("INSERT OR IGNORE INTO __murm_handover_left VALUES(?)", [slot])
-                .map_err(err)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO __murm_handover_left VALUES(?)",
+                [slot],
+            )
+            .map_err(err)?;
         }
         tx.commit().map_err(err)
     }
@@ -1760,7 +1769,10 @@ impl Target {
         if let Some((wall, mono)) = self.clock {
             let jump = now - wall - mono.elapsed().as_secs() as i64;
             if jump > RETURN_MIN {
-                tracing::warn!(jump, "the clock was set forward; tombstones are kept longer");
+                tracing::warn!(
+                    jump,
+                    "the clock was set forward; tombstones are kept longer"
+                );
                 for sql in [
                     "UPDATE records SET deleted=deleted+?1 WHERE deleted IS NOT NULL",
                     "UPDATE __murm_contact SET last=last+?1, clear=clear+?1, gone=gone+?1",
@@ -1782,7 +1794,13 @@ impl Target {
             let jumps = tx
                 .prepare_cached("SELECT rowid, at, jump FROM __murm_clock_jump ORDER BY at DESC")
                 .map_err(err)?
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
                 .map_err(err)?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(err)?;
@@ -2069,6 +2087,34 @@ fn hourly_sweep_wakes_parked_rows() {
             .unwrap_or_default()
             .is_empty()
     );
+}
+
+#[test]
+fn a_full_repair_queues_every_row_and_spread_len_counts_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut target =
+        Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    assert_eq!(target.spread_len().unwrap(), 0);
+    for id in ["a", "b", "c"] {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        target.write_batch(vec![Write {
+            columns: None,
+            record: Record::tomb(("addr".into(), vec![]), id.into()),
+            parity: false,
+            dependencies: None,
+            reply,
+        }]);
+        rx.try_recv().unwrap().unwrap();
+    }
+    assert_eq!(
+        target.spread_len().unwrap(),
+        0,
+        "written without parity: nothing queued"
+    );
+    target
+        .queue_repair(None, 0, i64::MAX, 256, None, false)
+        .unwrap();
+    assert_eq!(target.spread_len().unwrap(), 3, "a full sweep: every row");
 }
 
 #[test]
@@ -2373,7 +2419,8 @@ fn tombstones_wait_for_removals_and_for_a_clock_set_forward() {
     };
     // Member 1 is new, then in reach for long enough.
     assert!(!t.note_members(&[1], &[1], &none).unwrap());
-    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    t.db.execute("UPDATE __murm_contact SET clear=0", [])
+        .unwrap();
     assert!(t.note_members(&[1], &[1], &none).unwrap());
     // Member 9 was removed: two days by the leader's time, whenever this node heard of it.
     let removed = |hours: i64| BTreeMap::from([(9, now() - hours * 3600)]);
@@ -2394,7 +2441,15 @@ fn tombstones_wait_for_removals_and_for_a_clock_set_forward() {
         !t.note_members(&[1], &[1], &none).unwrap(),
         "tombstones may expire right after the clock jumped"
     );
-    assert!((0..=RETURN_MIN).contains(&(now() - t.db.query_row("SELECT last FROM __murm_contact WHERE peer=1", [], |r| r.get::<_, i64>(0)).unwrap())));
+    assert!(
+        (0..=RETURN_MIN).contains(
+            &(now()
+                - t.db
+                    .query_row("SELECT last FROM __murm_contact WHERE peer=1", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap())
+        )
+    );
     assert!(clear(&t, 1) >= RETURN_MIN - 1, "{}", clear(&t, 1));
 }
 
@@ -2404,7 +2459,8 @@ fn a_clock_set_forward_holds_removals_and_tombstones_by_the_true_time() {
     let mut t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
     let none = BTreeMap::new();
     assert!(!t.note_members(&[1], &[1], &none).unwrap());
-    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    t.db.execute("UPDATE __murm_contact SET clear=0", [])
+        .unwrap();
     assert!(t.note_members(&[1], &[1], &none).unwrap());
     // The wall clock jumps two days ahead. Member 9 was removed an hour before, a row deleted half an hour
     // before: by the clock now, 49 and 48.5 hours ago.
@@ -2419,14 +2475,16 @@ fn a_clock_set_forward_holds_removals_and_tombstones_by_the_true_time() {
     let removed = BTreeMap::from([(9, now() - 2 * day - 3600)]);
     assert!(!t.note_members(&[1], &[1], &removed).unwrap());
     // Member 1 has been back for long enough: only the removal still holds tombstones.
-    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    t.db.execute("UPDATE __murm_contact SET clear=0", [])
+        .unwrap();
     assert!(
         !t.note_members(&[1], &[1], &removed).unwrap(),
         "a removal an hour old by the true time no longer holds tombstones"
     );
-    let deleted: i64 = t
-        .db
-        .query_row("SELECT deleted FROM records WHERE id='gone'", [], |r| r.get(0))
+    let deleted: i64 =
+        t.db.query_row("SELECT deleted FROM records WHERE id='gone'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert!(
         now() - deleted < 3600,
@@ -2441,7 +2499,8 @@ fn a_member_removed_before_removal_times_were_kept_still_holds_tombstones() {
     let mut t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
     let none = BTreeMap::new();
     assert!(!t.note_members(&[1, 5], &[1, 5], &none).unwrap());
-    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    t.db.execute("UPDATE __murm_contact SET clear=0", [])
+        .unwrap();
     assert!(t.note_members(&[1, 5], &[1, 5], &none).unwrap());
     // Member 5 is gone from the list, with no removal time: removed by an older version.
     assert!(
@@ -2450,8 +2509,11 @@ fn a_member_removed_before_removal_times_were_kept_still_holds_tombstones() {
     );
     assert!(!t.note_members(&[1], &[1], &none).unwrap());
     // Two days later, by this node's note of it.
-    t.db.execute("UPDATE __murm_contact SET gone=gone-2*86400-60 WHERE peer=5", [])
-        .unwrap();
+    t.db.execute(
+        "UPDATE __murm_contact SET gone=gone-2*86400-60 WHERE peer=5",
+        [],
+    )
+    .unwrap();
     assert!(t.note_members(&[1], &[1], &none).unwrap());
 }
 
@@ -2461,7 +2523,8 @@ fn a_second_big_clock_jump_keeps_the_first_one_counted() {
     let mut t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
     let none = BTreeMap::new();
     assert!(!t.note_members(&[1], &[1], &none).unwrap());
-    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    t.db.execute("UPDATE __murm_contact SET clear=0", [])
+        .unwrap();
     assert!(t.note_members(&[1], &[1], &none).unwrap());
     let day = 86_400;
     // Member 9 was removed an hour before the first jump (two days ahead); minutes later the clock jumps ten
@@ -2471,11 +2534,15 @@ fn a_second_big_clock_jump_keeps_the_first_one_counted() {
         let (wall, mono) = t.clock.unwrap();
         t.clock = Some((wall - jump, mono));
         assert!(!t.note_members(&[1], &[1], &removed).unwrap());
-        t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+        t.db.execute("UPDATE __murm_contact SET clear=0", [])
+            .unwrap();
     }
     // Simulated: the first jump was noted 10 days before now by the clock after both.
-    t.db.execute("UPDATE __murm_clock_jump SET at=at-? WHERE jump=?", [10 * day, 2 * day])
-        .unwrap();
+    t.db.execute(
+        "UPDATE __murm_clock_jump SET at=at-? WHERE jump=?",
+        [10 * day, 2 * day],
+    )
+    .unwrap();
     assert!(
         !t.note_members(&[1], &[1], &removed).unwrap(),
         "a removal an hour old by the true time no longer holds tombstones after a second jump"
@@ -2494,8 +2561,10 @@ fn a_node_that_hands_over_lets_nothing_go_before_it_is_handed_over() {
         .unwrap();
     }
     let slot = |id: &str| {
-        t.db.query_row("SELECT slot FROM records WHERE id=?", [id], |r| r.get::<_, i64>(0))
-            .unwrap()
+        t.db.query_row("SELECT slot FROM records WHERE id=?", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
     };
     let (left, ahead) = (slot("left"), slot("ahead"));
     // Handed over up to "left", which no member keeps yet; "ahead" is not reached.
@@ -2513,10 +2582,9 @@ fn a_node_that_hands_over_lets_nothing_go_before_it_is_handed_over() {
         [],
     )
     .unwrap();
-    let done: i64 = t
-        .db
-        .query_row("SELECT slot FROM records WHERE id='done'", [], |r| r.get(0))
-        .unwrap();
+    let done: i64 =
+        t.db.query_row("SELECT slot FROM records WHERE id='done'", [], |r| r.get(0))
+            .unwrap();
     t.reset_handover(done).unwrap();
     t.discard("done", None, true).unwrap();
 }
@@ -2529,7 +2597,8 @@ fn a_node_that_stays_in_handover_expires_the_tombstones_it_handed_over() {
     let mut t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
     let none = BTreeMap::new();
     assert!(!t.note_members(&[1], &[1], &none).unwrap());
-    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    t.db.execute("UPDATE __murm_contact SET clear=0", [])
+        .unwrap();
     for id in ["handed", "pending"] {
         t.db.execute(
             "INSERT INTO records(id,addr,value,blob,deleted,written,digest,has_nodes) VALUES(?1,?1,'',0,1,0,NULL,0)",
@@ -2537,16 +2606,19 @@ fn a_node_that_stays_in_handover_expires_the_tombstones_it_handed_over() {
         )
         .unwrap();
     }
-    let handed: i64 = t
-        .db
-        .query_row("SELECT slot FROM records WHERE id='handed'", [], |r| r.get(0))
+    let handed: i64 =
+        t.db.query_row("SELECT slot FROM records WHERE id='handed'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     t.set_handover(handed, 0, &[]).unwrap();
     t.draining = true;
     t.expire(&[1], &[1], &none).unwrap();
     let left = |id: &str| {
-        t.db.query_row("SELECT count(*) FROM records WHERE id=?", [id], |r| r.get::<_, i64>(0))
-            .unwrap()
+        t.db.query_row("SELECT count(*) FROM records WHERE id=?", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
     };
     assert_eq!(
         (left("handed"), left("pending")),

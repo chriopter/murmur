@@ -1150,10 +1150,9 @@ async fn a_reply_whose_body_fails_after_its_headers_has_an_unknown_outcome() {
     );
     // The handler's own refusal keeps its kind.
     let mut refusal = tonic::Status::unavailable("node stopped");
-    refusal.metadata_mut().insert(
-        ANSWERED,
-        tonic::metadata::MetadataValue::from_static("1"),
-    );
+    refusal
+        .metadata_mut()
+        .insert(ANSWERED, tonic::metadata::MetadataValue::from_static("1"));
     assert_eq!(
         Link::default().once_failure(refusal).kind(),
         std::io::ErrorKind::NotConnected

@@ -457,9 +457,10 @@ impl Mesh for Node {
     // request. A failure on the way (or of the reply's body after its headers) carries no mark.
     async fn call(&self, req: Request<Packet>) -> std::result::Result<Response<Packet>, Status> {
         self.answer_call(req).await.map_err(|mut status| {
-            status
-                .metadata_mut()
-                .insert(crate::mesh::ANSWERED, tonic::metadata::MetadataValue::from_static("1"));
+            status.metadata_mut().insert(
+                crate::mesh::ANSWERED,
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
             status
         })
     }
@@ -548,7 +549,8 @@ impl Node {
             self.require_may_return(crate::auth::node_id(&key)).await?;
             // The members' addresses and keys and the list's version: nothing that could pass for a member list.
             let roster = self.0.links.store.roster();
-            let state: (u64, Vec<crate::Peer>) = (roster.version(), roster.peers.values().cloned().collect());
+            let state: (u64, Vec<crate::Peer>) =
+                (roster.version(), roster.peers.values().cloned().collect());
             self.require_serving()?;
             return Ok(Response::new(Packet {
                 method: String::new(),
@@ -685,7 +687,11 @@ impl Node {
         }
         Ok(())
     }
-    pub(super) async fn salvage(&self, from: &Vec<u8>, records: Vec<Record>) -> Result<Vec<Salvaged>> {
+    pub(super) async fn salvage(
+        &self,
+        from: &Vec<u8>,
+        records: Vec<Record>,
+    ) -> Result<Vec<Salvaged>> {
         if records.len() > PARITY_PAGE {
             return Err(err("too many records to take over"));
         }
@@ -697,17 +703,22 @@ impl Node {
         self.may_take_from(from).await?;
         // Released here on purpose, a busy or failing disk, a node handing off: nothing is saved here, and
         // another member may take it.
-        let taken = join_all(records.into_iter().zip(verdicts).map(|(r, verdict)| async move {
-            match verdict {
-                Holders::NotDeleted => self
-                    .handoff_copy(r)
-                    .await
-                    .unwrap_or_else(|e| Salvaged::Elsewhere(e.to_string())),
-                // The delete stands at its holders: nothing to take in.
-                Holders::Deleted => Salvaged::Taken,
-                Holders::Unknown(e) => Salvaged::Elsewhere(e),
-            }
-        }))
+        let taken = join_all(
+            records
+                .into_iter()
+                .zip(verdicts)
+                .map(|(r, verdict)| async move {
+                    match verdict {
+                        Holders::NotDeleted => self
+                            .handoff_copy(r)
+                            .await
+                            .unwrap_or_else(|e| Salvaged::Elsewhere(e.to_string())),
+                        // The delete stands at its holders: nothing to take in.
+                        Holders::Deleted => Salvaged::Taken,
+                        Holders::Unknown(e) => Salvaged::Elsewhere(e),
+                    }
+                }),
+        )
         .await;
         // A node that stopped or learned it is an older copy meanwhile may not pass these on: they go elsewhere.
         if *self.0.stop.borrow() {
@@ -764,9 +775,14 @@ impl Node {
                 .unwrap_or_else(|_| Err(timed_out("no answer in time")));
                 match reply {
                     Ok(ids) => deleted.extend(ids),
-                    Err(e) => return (indices, Err(format!(
-                        "cannot ask holder {holder} whether the row was deleted: {e}"
-                    ))),
+                    Err(e) => {
+                        return (
+                            indices,
+                            Err(format!(
+                                "cannot ask holder {holder} whether the row was deleted: {e}"
+                            )),
+                        );
+                    }
                 }
             }
             (indices, Ok(deleted))
@@ -887,7 +903,11 @@ impl Node {
             }
             "transfer" => {
                 let request: openraft::raft::TransferLeaderRequest<C> = arg!();
-                authored(&self.0.links.store, request.from_leader().leader_id.node_id, sender)?;
+                authored(
+                    &self.0.links.store,
+                    request.from_leader().leader_id.node_id,
+                    sender,
+                )?;
                 reply!(raft.handle_transfer_leader(request).await.map_err(err)?)
             }
             // A join a member received and sends on: checked again here, admitted only by the leader.
