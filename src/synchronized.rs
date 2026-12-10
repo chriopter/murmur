@@ -10,7 +10,7 @@ use std::{
     fmt::Debug,
     ops::{Bound, RangeBounds},
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Condvar, Mutex, RwLock},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -125,6 +125,246 @@ pub struct Store {
     // The version of the member list that each member named in an answer or a request.
     rosters: Arc<Mutex<std::collections::BTreeMap<u64, u64>>>,
     pub(crate) verify: Verifying,
+    purger: Arc<Purger>,
+}
+
+// Delete purged raft_log rows in small bounded transactions on a dedicated SQLite connection
+// (zero busy_timeout) so Raft reads never contend with purge, and Raft writes / WAL checkpoints
+// always take priority. In-memory test stores fall back to try_lock on the shared connection.
+const PURGE_BATCH_ROWS: usize = 64;
+const PURGE_BATCH_BYTES: usize = 512 << 10;
+const PURGE_BATCH_PAUSE: Duration = Duration::from_millis(2);
+const PURGE_CONTEND_PAUSE: Duration = Duration::from_millis(2);
+const PURGE_ERROR_PAUSE: Duration = Duration::from_millis(50);
+
+struct PurgeState {
+    pending: bool,
+    stop: bool,
+    #[cfg(test)]
+    paused: bool,
+}
+
+enum PurgeStep {
+    More,
+    Done,
+}
+
+struct Purger {
+    state: Arc<(Mutex<PurgeState>, Condvar)>,
+    meta_path: Option<PathBuf>,
+    meta: Arc<Mutex<Connection>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Purger {
+    fn new(meta_path: Option<PathBuf>, meta: Arc<Mutex<Connection>>) -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(PurgeState {
+                    pending: false,
+                    stop: false,
+                    #[cfg(test)]
+                    paused: false,
+                }),
+                Condvar::new(),
+            )),
+            meta_path,
+            meta,
+            thread: Mutex::new(None),
+        }
+    }
+
+    fn kick(&self) {
+        {
+            let mut st = self.state.0.lock().unwrap();
+            if st.stop {
+                return;
+            }
+            st.pending = true;
+            self.state.1.notify_one();
+        }
+        let mut slot = self.thread.lock().unwrap();
+        if slot.is_none() {
+            let meta_path = self.meta_path.clone();
+            let meta = self.meta.clone();
+            let state = self.state.clone();
+            match std::thread::Builder::new()
+                .name("raft-log-purge".into())
+                .spawn(move || purge_loop(meta_path, meta, state))
+            {
+                Ok(handle) => *slot = Some(handle),
+                Err(error) => tracing::warn!(%error, "could not start raft_log purge worker"),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn set_paused(&self, paused: bool) {
+        let mut st = self.state.0.lock().unwrap();
+        st.paused = paused;
+        self.state.1.notify_all();
+    }
+}
+
+impl Drop for Purger {
+    fn drop(&mut self) {
+        {
+            let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+            self.state.1.notify_all();
+        }
+        if let Some(thread) = self
+            .thread
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn open_purge_connection(path: &std::path::Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    // Back off immediately whenever a Raft write or WAL RESTART checkpoint holds the writer lock.
+    db.busy_timeout(Duration::ZERO)?;
+    db.execute_batch(
+        "PRAGMA synchronous=NORMAL;
+         PRAGMA wal_autocheckpoint=0;
+         PRAGMA journal_size_limit=67108864;",
+    )?;
+    Ok(db)
+}
+
+fn is_sqlite_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+fn purge_loop(
+    meta_path: Option<PathBuf>,
+    meta: Arc<Mutex<Connection>>,
+    state: Arc<(Mutex<PurgeState>, Condvar)>,
+) {
+    let mut dedicated: Option<Connection> = None;
+    let pause = |duration: Duration| {
+        let mut st = state.0.lock().unwrap();
+        st.pending = true;
+        if !st.stop {
+            let _ = state.1.wait_timeout(st, duration).unwrap();
+        }
+    };
+    loop {
+        {
+            let mut st = state.0.lock().unwrap();
+            while !st.stop
+                && (!st.pending || {
+                    #[cfg(test)]
+                    {
+                        st.paused
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                })
+            {
+                st = state.1.wait(st).unwrap();
+            }
+            if st.stop {
+                return;
+            }
+            st.pending = false;
+        }
+
+        let step = if let Some(ref path) = meta_path {
+            if dedicated.is_none() {
+                match open_purge_connection(path) {
+                    Ok(conn) => dedicated = Some(conn),
+                    Err(e) if is_sqlite_busy(&e) => {
+                        pause(PURGE_CONTEND_PAUSE);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not open raft_log purge connection; retrying");
+                        pause(PURGE_ERROR_PAUSE);
+                        continue;
+                    }
+                }
+            }
+            purge_one_batch(dedicated.as_mut().unwrap())
+        } else {
+            match meta.try_lock() {
+                Ok(mut c) => purge_one_batch(&mut c),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    pause(PURGE_CONTEND_PAUSE);
+                    continue;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => return,
+            }
+        };
+
+        match step {
+            Ok(PurgeStep::More) => pause(PURGE_BATCH_PAUSE),
+            Ok(PurgeStep::Done) => {}
+            Err(e) if is_sqlite_busy(&e) => pause(PURGE_CONTEND_PAUSE),
+            Err(error) => {
+                dedicated = None;
+                tracing::warn!(%error, "batched raft_log purge failed; retrying");
+                pause(PURGE_ERROR_PAUSE);
+            }
+        }
+    }
+}
+
+/// Deletes at most one bounded batch of `raft_log` rows with `idx <= purged`.
+fn purge_one_batch(c: &mut Connection) -> rusqlite::Result<PurgeStep> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let purged_bytes: Option<Vec<u8>> = tx
+        .query_row("SELECT value FROM raft_meta WHERE key='purged'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(purged_bytes) = purged_bytes else {
+        return Ok(PurgeStep::Done);
+    };
+    let purged: LogIdOf<C> = serde_json::from_slice(&purged_bytes).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(e))
+    })?;
+    let limit_idx = purged.index.min(i64::MAX as u64) as i64;
+    let mut cutoff = None;
+    let mut rows_in_batch = 0usize;
+    let mut bytes_in_batch = 0usize;
+    let mut hit_byte_limit = false;
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT idx, length(entry) FROM raft_log WHERE idx<=? ORDER BY idx ASC LIMIT ?",
+        )?;
+        let mut rows = stmt.query(params![limit_idx, PURGE_BATCH_ROWS as i64])?;
+        while let Some(row) = rows.next()? {
+            let idx: i64 = row.get(0)?;
+            let len = row.get::<_, i64>(1)?.max(0) as usize;
+            if rows_in_batch > 0 && bytes_in_batch.saturating_add(len) > PURGE_BATCH_BYTES {
+                hit_byte_limit = true;
+                break;
+            }
+            cutoff = Some(idx);
+            rows_in_batch += 1;
+            bytes_in_batch = bytes_in_batch.saturating_add(len);
+        }
+    }
+    let Some(cutoff) = cutoff else {
+        return Ok(PurgeStep::Done);
+    };
+    tx.execute("DELETE FROM raft_log WHERE idx<=?", [cutoff])?;
+    tx.commit()?;
+    Ok(if hit_byte_limit || rows_in_batch == PURGE_BATCH_ROWS {
+        PurgeStep::More
+    } else {
+        PurgeStep::Done
+    })
 }
 
 /// What a node does when a member's word does not check (`[cluster] verify`), how often it did not, and when each
@@ -286,8 +526,26 @@ impl Store {
         let marks = crate::marks::Marks::load(&c)?;
         let initial_roster: Roster = meta(&c, "roster")?.unwrap_or_default();
         let initial_applied = applied(&c)?.0.map_or(0, |id| id.index);
+        let has_unpurged = match meta::<LogIdOf<C>>(&c, "purged")? {
+            Some(p) => c
+                .query_row(
+                    "SELECT 1 FROM raft_log WHERE idx<=? LIMIT 1",
+                    [p.index.min(i64::MAX as u64) as i64],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(err)?
+                .is_some(),
+            None => false,
+        };
+        let meta_path = c.path().filter(|p| !p.is_empty()).map(PathBuf::from);
+        let meta = Arc::new(Mutex::new(c));
+        let purger = Arc::new(Purger::new(meta_path, meta.clone()));
+        if has_unpurged {
+            purger.kick();
+        }
         Ok(Self {
-            meta: Arc::new(Mutex::new(c)),
+            meta,
             app: Arc::new(Mutex::new(app)),
             app_path,
             snapshot_install: Default::default(),
@@ -298,6 +556,7 @@ impl Store {
             marks: Arc::new(Mutex::new(marks)),
             rosters: Default::default(),
             verify: Default::default(),
+            purger,
         })
     }
 
@@ -1243,12 +1502,21 @@ impl Store {
         let meta_db = self.meta.clone();
         tokio::task::spawn_blocking(move || {
             let c = meta_db.lock().unwrap();
+            let lo = match meta::<LogIdOf<C>>(&c, "purged")? {
+                Some(p) => match p.index.checked_add(1) {
+                    Some(min) => lo.max(min),
+                    None => return Ok(vec![]),
+                },
+                None => lo,
+            };
+            let hi = hi.min(i64::MAX as u64);
+            if lo > hi {
+                return Ok(vec![]);
+            }
             let mut s = c
                 .prepare_cached("SELECT entry FROM raft_log WHERE idx BETWEEN ? AND ? ORDER BY idx")
                 .map_err(err)?;
-            let mut rows = s
-                .query(params![lo as i64, hi.min(i64::MAX as u64) as i64])
-                .map_err(err)?;
+            let mut rows = s.query(params![lo as i64, hi as i64]).map_err(err)?;
             let mut remaining = max_bytes;
             let mut entries = Vec::new();
             while let Some(row) = rows.next().map_err(err)? {
@@ -1294,15 +1562,18 @@ impl RaftLogStorage<C> for Store {
         let meta_db = self.meta.clone();
         tokio::task::spawn_blocking(move || {
             let c = meta_db.lock().unwrap();
-            let last_purged_log_id = meta(&c, "purged")?;
-            let bytes: Option<Vec<u8>> = c
-                .query_row(
-                    "SELECT entry FROM raft_log ORDER BY idx DESC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(err)?;
+            let last_purged_log_id: Option<LogIdOf<C>> = meta(&c, "purged")?;
+            let bytes: Option<Vec<u8>> = match last_purged_log_id {
+                Some(p) if p.index >= i64::MAX as u64 => None,
+                _ => c
+                    .query_row(
+                        "SELECT entry FROM raft_log WHERE idx>? ORDER BY idx DESC LIMIT 1",
+                        [last_purged_log_id.map_or(-1, |l| l.index as i64)],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(err)?,
+            };
             let last_log_id = bytes
                 .map(|b| crate::codec::from_slice::<EntryOf<C>>(&b).map(|e| e.log_id()))
                 .transpose()?
@@ -1365,28 +1636,40 @@ impl RaftLogStorage<C> for Store {
     async fn truncate_after(&mut self, id: Option<LogIdOf<C>>) -> Result<()> {
         let meta_db = self.meta.clone();
         tokio::task::spawn_blocking(move || {
-            meta_db
-                .lock()
-                .unwrap()
-                .execute(
-                    "DELETE FROM raft_log WHERE idx>?",
-                    [id.map_or(-1, |l| l.index as i64)],
-                )
+            let mut c = meta_db.lock().unwrap();
+            let tx = c
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(err)?;
-            Ok(())
+            let purged = meta::<LogIdOf<C>>(&tx, "purged")?;
+            let after = match (id, purged) {
+                (Some(l), Some(p)) => l.index.max(p.index).min(i64::MAX as u64) as i64,
+                (Some(l), None) => l.index.min(i64::MAX as u64) as i64,
+                (None, Some(p)) => p.index.min(i64::MAX as u64) as i64,
+                (None, None) => -1,
+            };
+            tx.execute("DELETE FROM raft_log WHERE idx>?", [after])
+                .map_err(err)?;
+            tx.commit().map_err(err)
         })
         .await
         .map_err(err)?
     }
     async fn purge(&mut self, id: LogIdOf<C>) -> Result<()> {
         let meta_db = self.meta.clone();
+        let purger = self.purger.clone();
         tokio::task::spawn_blocking(move || {
-            let mut c = meta_db.lock().unwrap();
-            let tx = c.transaction().map_err(err)?;
-            tx.execute("DELETE FROM raft_log WHERE idx<=?", [id.index as i64])
-                .map_err(err)?;
-            set(&tx, "purged", &id)?;
-            tx.commit().map_err(err)
+            {
+                let mut c = meta_db.lock().unwrap();
+                let tx = c
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(err)?;
+                if meta::<LogIdOf<C>>(&tx, "purged")?.is_none_or(|p| p < id) {
+                    set(&tx, "purged", &id)?;
+                    tx.commit().map_err(err)?;
+                }
+            }
+            purger.kick();
+            Ok(())
         })
         .await
         .map_err(err)?
@@ -3006,5 +3289,524 @@ async fn a_log_of_murmur_0_1_is_read_and_its_admissions_applied() {
     assert!(
         !roster.peers.contains_key(&joiner.id),
         "a forged admission of 0.1 was applied"
+    );
+}
+
+#[cfg(test)]
+fn log_id(term: u64, index: u64) -> LogIdOf<C> {
+    use openraft::vote::RaftLeaderIdExt;
+    openraft::LogId::new(
+        <<C as openraft::RaftTypeConfig>::LeaderId as RaftLeaderIdExt>::new_committed(term, 1),
+        index,
+    )
+}
+
+#[cfg(test)]
+fn large_entry(term: u64, index: u64, payload_len: usize) -> EntryOf<C> {
+    // Non-uniform bytes so neither SQLite nor filesystem sparse/compression tricks hide I/O.
+    let mut bytes = vec![0u8; payload_len];
+    let mut state = index.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
+    for chunk in bytes.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let b = state.to_le_bytes();
+        chunk.copy_from_slice(&b[..chunk.len()]);
+    }
+    EntryOf::<C>::new_normal(
+        log_id(term, index),
+        Command::SqlNext(vec![Operation::Changes(bytes)]),
+    )
+}
+
+#[cfg(test)]
+fn insert_raw_log_entries(
+    c: &mut Connection,
+    range: std::ops::RangeInclusive<u64>,
+    payload_len: usize,
+) {
+    let mut idx = *range.start();
+    let end = *range.end();
+    while idx <= end {
+        let tx = c.transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare_cached("REPLACE INTO raft_log VALUES (?,?)")
+                .unwrap();
+            let batch_end = (idx + 199).min(end);
+            while idx <= batch_end {
+                let e = if payload_len == 0 {
+                    EntryOf::<C>::new_blank(log_id(1, idx))
+                } else {
+                    large_entry(1, idx, payload_len)
+                };
+                stmt.execute(params![idx as i64, crate::codec::to_vec(&e).unwrap()])
+                    .unwrap();
+                idx += 1;
+            }
+        }
+        tx.commit().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_does_not_stall_concurrent_log_io() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let meta_path = dir.path().join("synchronized.db");
+    let app_path = dir.path().join("app.db");
+    let mut store = Store::init_at(
+        app_path.clone(),
+        Connection::open(&meta_path).unwrap(),
+        Connection::open(&app_path).unwrap(),
+    )
+    .unwrap();
+    let _checkpoint = crate::checkpoint::Checkpoint::start(&meta_path).unwrap();
+
+    const COUNT: u64 = 5_000;
+    const ENTRY_BYTES: usize = 64 * 1024;
+    {
+        let mut c = store.meta.lock().unwrap();
+        insert_raw_log_entries(&mut c, 1..=COUNT, ENTRY_BYTES);
+        // Move the 320 MiB log into the main file, matching a long-lived node before purge.
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")
+            .unwrap();
+    }
+
+    let stop_probe = Arc::new(AtomicBool::new(false));
+    let probe_ready = Arc::new(tokio::sync::Notify::new());
+    let mut probe_store = store.clone();
+    let probe_stop = stop_probe.clone();
+    let ready_tx = probe_ready.clone();
+    let probe = tokio::spawn(async move {
+        let _ = probe_store.read_vote().await.unwrap();
+        ready_tx.notify_one();
+        let mut next_idx = COUNT + 1;
+        let mut max_read = Duration::ZERO;
+        let mut max_append = Duration::ZERO;
+        let mut appended = 0u64;
+        while !probe_stop.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            let _ = probe_store.read_vote().await.unwrap();
+            max_read = max_read.max(t0.elapsed());
+
+            let t1 = Instant::now();
+            probe_store
+                .append(
+                    [EntryOf::<C>::new_blank(log_id(1, next_idx))],
+                    IOFlushed::<C>::noop(),
+                )
+                .await
+                .unwrap();
+            max_append = max_append.max(t1.elapsed());
+            next_idx += 1;
+            appended += 1;
+
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        (max_read, max_append, appended)
+    });
+
+    probe_ready.notified().await;
+    let purge_start = Instant::now();
+    store.purge(log_id(1, COUNT)).await.unwrap();
+    let purge_call = purge_start.elapsed();
+    let remaining_after_purge: i64 = store
+        .meta
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM raft_log WHERE idx <= ?",
+            [COUNT as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Wait until all purged rows have physically been deleted while the probe keeps running.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining: i64 = {
+            let c = store.meta.lock().unwrap();
+            c.query_row(
+                "SELECT count(*) FROM raft_log WHERE idx <= ?",
+                [COUNT as i64],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background purge did not finish within 30s ({remaining} rows left)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let drain_total = purge_start.elapsed();
+
+    stop_probe.store(true, Ordering::Relaxed);
+    let (max_read, max_append, appended) = probe.await.unwrap();
+    let max_wait = max_read.max(max_append);
+    eprintln!(
+        "purge_stall_metrics: entries={COUNT}x{ENTRY_BYTES}B purge_call={purge_call:?} remaining_after_purge={remaining_after_purge} max_read_vote={max_read:?} max_append={max_append:?} drain_total={drain_total:?} appended={appended}"
+    );
+
+    // Every concurrently appended entry > COUNT must still be present and readable.
+    let tail = store
+        .try_get_log_entries((COUNT + 1)..=(COUNT + appended))
+        .await
+        .unwrap();
+    assert_eq!(tail.len() as u64, appended);
+    assert!(
+        remaining_after_purge > 0,
+        "purge() blocked until all {COUNT} rows were physically deleted"
+    );
+    assert!(
+        appended >= 10,
+        "too few concurrent appends completed during drain ({appended})"
+    );
+    assert!(
+        purge_call < Duration::from_secs(1) && purge_call < drain_total / 4,
+        "purge() blocked caller for {purge_call:?} (drain_total={drain_total:?})"
+    );
+    assert!(
+        max_wait < Duration::from_secs(1) && max_wait < drain_total / 4,
+        "concurrent Raft log IO stalled for {max_wait:?} during purge (read={max_read:?}, append={max_append:?}, drain_total={drain_total:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_of_large_entries_does_not_block_raft_reads() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let meta_path = dir.path().join("synchronized.db");
+    let app_path = dir.path().join("app.db");
+    let mut store = Store::init_at(
+        app_path.clone(),
+        Connection::open(&meta_path).unwrap(),
+        Connection::open(&app_path).unwrap(),
+    )
+    .unwrap();
+
+    // 4 MiB entries exceed PURGE_BATCH_BYTES individually; each is deleted in its own 1-row
+    // batch on the dedicated purge connection so Raft reads and appends stay responsive.
+    const COUNT: u64 = 24;
+    const ENTRY_BYTES: usize = 4 << 20;
+    {
+        let mut c = store.meta.lock().unwrap();
+        insert_raw_log_entries(&mut c, 1..=COUNT, ENTRY_BYTES);
+        insert_raw_log_entries(&mut c, (COUNT + 1)..=(COUNT + 4), 0);
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")
+            .unwrap();
+    }
+
+    // Hold the purge worker until after purge() commits and the concurrent probe is active,
+    // so reads and appends deterministically overlap the 4 MiB deletions.
+    store.purger.set_paused(true);
+    let start = Instant::now();
+    store.purge(log_id(1, COUNT)).await.unwrap();
+    let purge_call = start.elapsed();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut probe_store = store.clone();
+    let stop_probe = stop.clone();
+    let ready_tx = ready.clone();
+    let probe = tokio::spawn(async move {
+        let mut next_idx = COUNT + 5;
+        let mut max_read = Duration::ZERO;
+        let mut max_append = Duration::ZERO;
+        let mut ops = 0u64;
+        while !stop_probe.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            let _ = probe_store.read_vote().await.unwrap();
+            let tail = probe_store
+                .try_get_log_entries(1..=(COUNT + 4))
+                .await
+                .unwrap();
+            max_read = max_read.max(t0.elapsed());
+            assert_eq!(tail.len(), 4);
+
+            let t1 = Instant::now();
+            probe_store
+                .append(
+                    [EntryOf::<C>::new_blank(log_id(1, next_idx))],
+                    IOFlushed::<C>::noop(),
+                )
+                .await
+                .unwrap();
+            max_append = max_append.max(t1.elapsed());
+            next_idx += 1;
+            ops += 1;
+            if ops == 1 {
+                ready_tx.notify_one();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        (max_read, max_append, ops)
+    });
+
+    ready.notified().await;
+    store.purger.set_paused(false);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining: i64 = store
+            .meta
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM raft_log WHERE idx <= ?",
+                [COUNT as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "large-entry purge did not drain ({remaining} rows left)"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (max_read, max_append, ops) = probe.await.unwrap();
+    eprintln!(
+        "purge_large_entry_metrics: entries={COUNT}x{ENTRY_BYTES}B purge_call={purge_call:?} max_read={max_read:?} max_append={max_append:?} ops={ops}"
+    );
+    assert!(
+        purge_call < Duration::from_secs(1),
+        "purge() blocked for {purge_call:?}"
+    );
+    assert!(
+        max_read.max(max_append) < Duration::from_secs(1),
+        "Raft IO blocked during 4 MiB entry purge (read={max_read:?}, append={max_append:?})"
+    );
+}
+
+#[tokio::test]
+async fn purged_entries_are_hidden_before_physical_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_path = dir.path().join("app.db");
+    let mut store = Store::init_at(
+        app_path.clone(),
+        Connection::open_in_memory().unwrap(),
+        Connection::open(&app_path).unwrap(),
+    )
+    .unwrap();
+
+    // Populate indices 0..=50, then advance only the `purged` mark (simulating mid-batch state).
+    {
+        let mut c = store.meta.lock().unwrap();
+        insert_raw_log_entries(&mut c, 0..=50, 0);
+        set(&c, "purged", &log_id(1, 0)).unwrap();
+    }
+    let got = store.try_get_log_entries(0..=5).await.unwrap();
+    assert_eq!(
+        got.iter().map(|e| e.log_id().index).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5],
+        "index 0 must be hidden when purged=0"
+    );
+
+    set(&store.meta.lock().unwrap(), "purged", &log_id(1, 30)).unwrap();
+    assert!(store.try_get_log_entries(0..=30).await.unwrap().is_empty());
+    let all = store.try_get_log_entries(..).await.unwrap();
+    assert_eq!(
+        all.iter().map(|e| e.log_id().index).collect::<Vec<_>>(),
+        (31..=50).collect::<Vec<_>>()
+    );
+    let limited = store.limited_get_log_entries(1, 51).await.unwrap();
+    assert_eq!(limited.first().unwrap().log_id().index, 31);
+    let state = store.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, Some(log_id(1, 30)));
+    assert_eq!(state.last_log_id, Some(log_id(1, 50)));
+
+    // Truncate above purged keeps purged rows untouched and removes only > 40.
+    store.truncate_after(Some(log_id(1, 40))).await.unwrap();
+    let state = store.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, Some(log_id(1, 30)));
+    assert_eq!(state.last_log_id, Some(log_id(1, 40)));
+    assert_eq!(
+        store
+            .try_get_log_entries(0..=50)
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.log_id().index)
+            .collect::<Vec<_>>(),
+        (31..=40).collect::<Vec<_>>()
+    );
+
+    // When purged moves past all physically present rows (e.g. snapshot install),
+    // get_log_state() must report last_log_id == last_purged_log_id, not an older stale row.
+    set(&store.meta.lock().unwrap(), "purged", &log_id(3, 60)).unwrap();
+    assert!(store.try_get_log_entries(0..=100).await.unwrap().is_empty());
+    assert!(
+        store
+            .limited_get_log_entries(0, 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let state = store.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, Some(log_id(3, 60)));
+    assert_eq!(state.last_log_id, Some(log_id(3, 60)));
+}
+
+#[tokio::test]
+async fn restart_cleans_up_leftover_purged_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta_path = dir.path().join("synchronized.db");
+    let app_path = dir.path().join("app.db");
+
+    // Simulate a crash after recording `purged = 150` while rows 1..=200 are still on disk.
+    {
+        let store = Store::init_at(
+            app_path.clone(),
+            Connection::open(&meta_path).unwrap(),
+            Connection::open(&app_path).unwrap(),
+        )
+        .unwrap();
+        let mut c = store.meta.lock().unwrap();
+        insert_raw_log_entries(&mut c, 1..=200, 1024);
+        set(&c, "purged", &log_id(1, 150)).unwrap();
+    }
+
+    let mut reopened = Store::init_at(
+        app_path.clone(),
+        Connection::open(&meta_path).unwrap(),
+        Connection::open(&app_path).unwrap(),
+    )
+    .unwrap();
+
+    // Immediately after reopen, rows <= 150 must already be invisible.
+    let state = reopened.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, Some(log_id(1, 150)));
+    assert_eq!(state.last_log_id, Some(log_id(1, 200)));
+    let visible = reopened.try_get_log_entries(1..=200).await.unwrap();
+    assert_eq!(visible.len(), 50);
+    assert_eq!(visible.first().unwrap().log_id().index, 151);
+
+    // The startup cleanup must physically delete the leftover rows <= 150 in batches.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining: i64 = reopened
+            .meta
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM raft_log WHERE idx <= 150", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restart did not drain leftover purged rows ({remaining} left)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Live rows 151..=200 must remain intact.
+    let after = reopened.try_get_log_entries(1..=200).await.unwrap();
+    assert_eq!(
+        after.iter().map(|e| e.log_id().index).collect::<Vec<_>>(),
+        (151..=200).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_purge_and_append_preserves_new_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta_path = dir.path().join("synchronized.db");
+    let app_path = dir.path().join("app.db");
+    let mut store = Store::init_at(
+        app_path.clone(),
+        Connection::open(&meta_path).unwrap(),
+        Connection::open(&app_path).unwrap(),
+    )
+    .unwrap();
+    {
+        let mut c = store.meta.lock().unwrap();
+        insert_raw_log_entries(&mut c, 1..=600, 16 * 1024);
+    }
+
+    // Hold the background worker while issuing the first purge, starting appends, and advancing
+    // to a second purge, so all three deterministically overlap before draining.
+    store.purger.set_paused(true);
+    store.purge(log_id(1, 300)).await.unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_tx = started.clone();
+    let release_writer = Arc::new(tokio::sync::Notify::new());
+    let release_rx = release_writer.clone();
+    let mut appender = store.clone();
+    let writer = tokio::spawn(async move {
+        for idx in 601..=800 {
+            appender
+                .append(
+                    [EntryOf::<C>::new_blank(log_id(2, idx))],
+                    IOFlushed::<C>::noop(),
+                )
+                .await
+                .unwrap();
+            if idx == 610 {
+                started_tx.notify_one();
+                release_rx.notified().await;
+            }
+        }
+    });
+
+    started.notified().await;
+    let remaining_mid_purge: i64 = store
+        .meta
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM raft_log WHERE idx <= 300", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(remaining_mid_purge, 300);
+
+    // Advance the purge mark and resume both the purger and the remaining appends together.
+    store.purge(log_id(1, 450)).await.unwrap();
+    store.purger.set_paused(false);
+    release_writer.notify_one();
+    writer.await.unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let remaining: i64 = store
+            .meta
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM raft_log WHERE idx <= 450", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second purge did not finish draining ({remaining} left)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let state = store.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, Some(log_id(1, 450)));
+    assert_eq!(state.last_log_id, Some(log_id(2, 800)));
+    let entries = store.try_get_log_entries(0..=800).await.unwrap();
+    assert_eq!(
+        entries.iter().map(|e| e.log_id().index).collect::<Vec<_>>(),
+        (451..=800).collect::<Vec<_>>()
     );
 }
