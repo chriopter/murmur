@@ -3363,7 +3363,14 @@ async fn purge_does_not_stall_concurrent_log_io() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    let dir = tempfile::tempdir().unwrap();
+    // In memory where there is any: this measures waiting for locks. 320 MiB on a shared disk measured that disk,
+    // and held up the tests beside it.
+    let memory = std::path::Path::new("/dev/shm");
+    let dir = if memory.is_dir() {
+        tempfile::tempdir_in(memory).unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    };
     let meta_path = dir.path().join("synchronized.db");
     let app_path = dir.path().join("app.db");
     let mut store = Store::init_at(
