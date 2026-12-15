@@ -973,20 +973,23 @@ impl Node {
                 // An overlapping offer retries after the first has stored its rows.
                 let guard = RepairOffer::claim(&self.0.repair_offers, &keys);
                 let claimed = guard.ids.clone();
-                let (mut acks, missing) = self
-                    .with_target(move |t| {
-                        let mut acks = Vec::new();
-                        let mut missing = Vec::new();
-                        for (id, deleted) in keys {
-                            let ack = t.copy_status(&id, deleted)?;
-                            if ack.is_none() && claimed.contains(&id) {
-                                missing.push((acks.len(), (id, deleted)));
-                            }
-                            acks.push(ack);
+                // Read beside the writer: hundreds of lookups on a cold disk would hold up every write.
+                let node = self.clone();
+                let (mut acks, missing) = tokio::task::spawn_blocking(move || {
+                    let t = node.0.repair_reader.lock().unwrap();
+                    let mut acks = Vec::new();
+                    let mut missing = Vec::new();
+                    for (id, deleted) in keys {
+                        let ack = t.copy_status(&id, deleted)?;
+                        if ack.is_none() && claimed.contains(&id) {
+                            missing.push((acks.len(), (id, deleted)));
                         }
-                        Ok((acks, missing))
-                    })
-                    .await?;
+                        acks.push(ack);
+                    }
+                    Ok::<_, std::io::Error>((acks, missing))
+                })
+                .await
+                .map_err(err)??;
                 if !missing.is_empty() {
                     let (indices, missing): (Vec<_>, Vec<_>) = missing.into_iter().unzip();
                     // The fetch response carries the missing payloads. Acknowledge

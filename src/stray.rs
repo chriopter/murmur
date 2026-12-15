@@ -174,6 +174,17 @@ pub(crate) struct ParityCompletion {
 
 pub(crate) const FOREGROUND_BATCH: usize = 512;
 
+/// Where a row belongs and what is noted about its copies, without its payload (`placements`).
+pub(crate) struct Placed {
+    pub slot: i64,
+    pub record: Record,
+    pub file: bool,
+    pub dependencies: std::collections::BTreeSet<u64>,
+    /// Holders still owed the row.
+    pub due: Vec<u64>,
+    pub lane: Option<Lane>,
+}
+
 pub(crate) struct Target {
     pub draining: bool,
     pub single_member: bool,
@@ -588,6 +599,81 @@ impl Target {
         let more = out.len() == limit;
         Ok((out, more))
     }
+    /// A page of rows for the full repair sweep: no payload is read.
+    pub fn placements(&self, after: i64, through: i64, limit: usize) -> Result<Vec<Placed>> {
+        let mut q = self
+            .db
+            .prepare_cached(
+                "SELECT slot,id,addr,deleted,written,has_nodes,blob,
+                (SELECT json_group_array(addr ORDER BY addr) FROM aliases WHERE slot=r.slot),
+                (SELECT json_group_array(peer) FROM __murm_dependencies WHERE slot=r.slot),
+                (SELECT json_group_array(peer) FROM __murm_home_due WHERE slot=r.slot),
+                (SELECT lane FROM spread WHERE slot=r.slot)
+                FROM records r WHERE slot>?1 AND slot<=?2 ORDER BY slot LIMIT ?3",
+            )
+            .map_err(err)?;
+        let mut rows = q
+            .query(params![after, through, limit as i64])
+            .map_err(err)?;
+        let mut out = Vec::new();
+        let peers = |json: String| -> Result<Vec<u64>> {
+            let peers: Vec<i64> = serde_json::from_str(&json).map_err(err)?;
+            Ok(peers.into_iter().map(|p| p as u64).collect())
+        };
+        while let Some(r) = rows.next().map_err(err)? {
+            let aliases: String = r.get(7).map_err(err)?;
+            out.push(Placed {
+                slot: r.get(0).map_err(err)?,
+                record: Record {
+                    path: None,
+                    known_holders: None,
+                    digest: None,
+                    has_nodes: r.get(5).map_err(err)?,
+                    addr: r.get(2).map_err(err)?,
+                    aliases: serde_json::from_str(&aliases).map_err(err)?,
+                    written: r.get(4).map_err(err)?,
+                    row: Row {
+                        id: r.get(1).map_err(err)?,
+                        value: String::new(),
+                        blob: None,
+                    },
+                    deleted: r.get(3).map_err(err)?,
+                },
+                file: r.get(6).map_err(err)?,
+                dependencies: peers(r.get(8).map_err(err)?)?.into_iter().collect(),
+                due: peers(r.get(9).map_err(err)?)?,
+                lane: r
+                    .get::<_, Option<i64>>(10)
+                    .map_err(err)?
+                    .map(|lane| match lane {
+                        0 => Lane::Repair,
+                        1 => Lane::Fresh,
+                        _ => Lane::Parked,
+                    }),
+            });
+        }
+        Ok(out)
+    }
+    /// Queues these rows for a parity check with all their holders. One that is gone meanwhile is left out.
+    pub fn queue_slots(&mut self, slots: &[i64]) -> Result<()> {
+        let tx = self.db.unchecked_transaction().map_err(err)?;
+        for slot in slots {
+            tx.prepare_cached(
+                "INSERT INTO spread(slot,known_holders) SELECT slot,'[]' FROM records WHERE slot=?
+                ON CONFLICT(slot) DO UPDATE SET lane=CASE WHEN lane=2 THEN 0 ELSE lane END,
+                known_holders=CASE WHEN lane<>1 THEN '[]' END",
+            )
+            .map_err(err)?
+            .execute([slot])
+            .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        if let Some(&first) = slots.iter().min() {
+            self.dirty[Lane::Repair as usize]
+                .fetch_min(first, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
     pub fn repair_view(&self) -> Result<Option<Vec<u8>>> {
         self.db
             .query_row("SELECT view FROM __murm_repair_view WHERE id=1", [], |r| {
@@ -596,7 +682,8 @@ impl Target {
             .optional()
             .map_err(err)
     }
-    /// Rows waiting for a parity check or copy (`spread`): a full repair sweep puts every row here.
+    /// Rows waiting for a parity check or copy (`spread`).
+    #[cfg(test)]
     pub fn spread_len(&self) -> Result<u64> {
         self.db
             .query_row("SELECT count(*) FROM spread", [], |r| r.get::<_, i64>(0))
@@ -710,7 +797,7 @@ impl Target {
         after: i64,
         through: i64,
         limit: usize,
-        delta: Option<&RepairDelta<'_>>,
+        delta: &RepairDelta<'_>,
         audit: bool,
     ) -> Result<Option<i64>> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
@@ -731,67 +818,56 @@ impl Target {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(err)?;
         for slot in &slots {
-            if let Some(delta) = delta {
-                // A parked row may have been written under an intermediate live
-                // view, even if the before/after placements are identical.
-                tx.prepare_cached(
-                    "UPDATE spread SET lane=0,known_holders='[]' WHERE slot=? AND lane=2",
-                )
+            // A parked row may have been written under an intermediate live
+            // view, even if the before/after placements are identical.
+            tx.prepare_cached(
+                "UPDATE spread SET lane=0,known_holders='[]' WHERE slot=? AND lane=2",
+            )
+            .map_err(err)?
+            .execute([slot])
+            .map_err(err)?;
+            let (id, addr, has_nodes): (String, String, bool) = tx
+                .prepare_cached("SELECT id,addr,has_nodes FROM records WHERE slot=?")
                 .map_err(err)?
-                .execute([slot])
+                .query_row([slot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .map_err(err)?;
-                let (id, addr, has_nodes): (String, String, bool) = tx
-                    .prepare_cached("SELECT id,addr,has_nodes FROM records WHERE slot=?")
+            let aliases = has_nodes.then(|| self.aliases(*slot)).transpose()?;
+            let (mut known, deps) = delta(
+                *slot,
+                &addr,
+                aliases.as_deref(),
+                id.split_once('\0').map_or(id.as_str(), |(_, id)| id),
+            );
+            if audit {
+                let saved = tx
+                    .prepare_cached("SELECT peer FROM __murm_dependencies WHERE slot=?")
                     .map_err(err)?
-                    .query_row([slot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .query_map([slot], |r| r.get::<_, i64>(0).map(|id| id as u64))
+                    .map_err(err)?
+                    .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
                     .map_err(err)?;
-                let aliases = has_nodes.then(|| self.aliases(*slot)).transpose()?;
-                let (mut known, deps) = delta(
-                    *slot,
-                    &addr,
-                    aliases.as_deref(),
-                    id.split_once('\0').map_or(id.as_str(), |(_, id)| id),
-                );
-                if audit {
-                    let saved = tx
-                        .prepare_cached("SELECT peer FROM __murm_dependencies WHERE slot=?")
-                        .map_err(err)?
-                        .query_map([slot], |r| r.get::<_, i64>(0).map(|id| id as u64))
-                        .map_err(err)?
-                        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
-                        .map_err(err)?;
-                    if known.as_ref().is_some_and(|expected| {
-                        expected
-                            .iter()
-                            .copied()
-                            .collect::<std::collections::BTreeSet<_>>()
-                            == saved
-                            && deps
-                                .as_ref()
-                                .is_some_and(|deps| deps.iter().all(|p| saved.contains(p)))
-                    }) {
-                        continue;
-                    }
-                    known = Some(Vec::new());
+                if known.as_ref().is_some_and(|expected| {
+                    expected
+                        .iter()
+                        .copied()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        == saved
+                        && deps
+                            .as_ref()
+                            .is_some_and(|deps| deps.iter().all(|p| saved.contains(p)))
+                }) {
+                    continue;
                 }
-                if let Some(deps) = deps {
-                    self.dependencies(*slot, &deps)?;
-                }
-                if let Some(known) = known {
-                    // Overlapping deltas must check all holders. A pending full repair (NULL) wins.
-                    tx.prepare_cached("INSERT INTO spread(slot,known_holders) VALUES(?1,?2)
+                known = Some(Vec::new());
+            }
+            if let Some(deps) = deps {
+                self.dependencies(*slot, &deps)?;
+            }
+            if let Some(known) = known {
+                // Overlapping deltas must check all holders. A pending full repair (NULL) wins.
+                tx.prepare_cached("INSERT INTO spread(slot,known_holders) VALUES(?1,?2)
                         ON CONFLICT(slot) DO UPDATE SET lane=CASE WHEN lane=2 THEN 0 ELSE lane END, known_holders=CASE WHEN known_holders IS NOT NULL THEN '[]' END")
                         .map_err(err)?.execute(params![slot, serde_json::to_string(&known).map_err(err)?]).map_err(err)?;
-                }
-            } else {
-                tx.prepare_cached(
-                    "INSERT INTO spread(slot,known_holders) VALUES(?,'[]')
-                    ON CONFLICT(slot) DO UPDATE SET lane=CASE WHEN lane=2 THEN 0 ELSE lane END,
-                    known_holders=CASE WHEN lane<>1 THEN '[]' END",
-                )
-                .map_err(err)?
-                .execute([slot])
-                .map_err(err)?;
             }
         }
         let last = slots.last().copied();
@@ -1924,7 +2000,7 @@ fn legacy_placement_survives_migration_and_a_repair_batch() {
     }
     source.bind_legacy_nodes(&roster).unwrap();
     source
-        .queue_repair(None, 0, i64::MAX, 2, None, false)
+        .queue_repair(None, 0, i64::MAX, 2, &check, false)
         .unwrap();
     let records: Vec<_> = source
         .batch(0, 2, Some(Lane::Repair))
@@ -2005,7 +2081,7 @@ fn killed_sweeps_resume_at_committed_slots_and_preserve_fresh_work() {
         let dir = PathBuf::from(dir);
         let mut t = open(&dir);
         let (_, cursor) = t.sweep_cursor().unwrap();
-        t.queue_repair(None, cursor, i64::MAX, 1, None, false)
+        t.queue_repair(None, cursor, i64::MAX, 1, &check, false)
             .unwrap();
         std::fs::write(dir.join("committed"), []).unwrap();
         loop {
@@ -2054,7 +2130,8 @@ fn killed_sweeps_resume_at_committed_slots_and_preserve_fresh_work() {
             );
             assert_eq!(t.batch(0, 10, Some(Lane::Fresh)).unwrap().len(), 1);
         }
-        t.queue_repair(None, 2, i64::MAX, 10, None, false).unwrap();
+        t.queue_repair(None, 2, i64::MAX, 10, &check, false)
+            .unwrap();
         t.advance_scan().unwrap();
         t.save_repair_view(after.as_bytes()).unwrap();
         assert!(t.pending_sweep().unwrap().is_none());
@@ -2074,9 +2151,7 @@ fn hourly_sweep_wakes_parked_rows() {
         .db
         .execute_batch("UPDATE spread SET lane=2,known_holders='[42]'")
         .unwrap();
-    target
-        .queue_repair(None, 0, i64::MAX, 1, None, false)
-        .unwrap();
+    target.queue_slots(&[1, 99]).unwrap();
     let page = target.batch(0, 1, Some(Lane::Repair)).unwrap();
     assert_eq!(page.len(), 1);
     assert!(
@@ -2090,7 +2165,7 @@ fn hourly_sweep_wakes_parked_rows() {
 }
 
 #[test]
-fn a_full_repair_queues_every_row_and_spread_len_counts_them() {
+fn queued_slots_wait_for_a_parity_check() {
     let dir = tempfile::tempdir().unwrap();
     let mut target =
         Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
@@ -2111,10 +2186,8 @@ fn a_full_repair_queues_every_row_and_spread_len_counts_them() {
         0,
         "written without parity: nothing queued"
     );
-    target
-        .queue_repair(None, 0, i64::MAX, 256, None, false)
-        .unwrap();
-    assert_eq!(target.spread_len().unwrap(), 3, "a full sweep: every row");
+    target.queue_slots(&[1, 2, 3]).unwrap();
+    assert_eq!(target.spread_len().unwrap(), 3, "queued: every row");
 }
 
 #[test]
@@ -2133,7 +2206,7 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
     }]);
     rx.try_recv().unwrap().unwrap();
     target
-        .queue_repair(None, 0, i64::MAX, 1, None, false)
+        .queue_repair(None, 0, i64::MAX, 1, &check, false)
         .unwrap();
     assert_eq!(target.batch(0, 1, Some(Lane::Fresh)).unwrap().len(), 1);
     let slot = target.last_slot().unwrap();
@@ -2151,11 +2224,11 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
         )
         .unwrap();
     target
-        .queue_repair(Some(99), 0, i64::MAX, 1, None, false)
+        .queue_repair(Some(99), 0, i64::MAX, 1, &check, false)
         .unwrap();
     assert!(target.batch(0, 1, Some(Lane::Repair)).unwrap().is_empty());
     target
-        .queue_repair(Some(42), 0, i64::MAX, 1, None, false)
+        .queue_repair(Some(42), 0, i64::MAX, 1, &check, false)
         .unwrap();
     assert_eq!(target.batch(0, 1, Some(Lane::Repair)).unwrap().len(), 1);
     // An arriving replica can acknowledge a late live copy, but must keep its tombstone.
@@ -2177,6 +2250,12 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
     assert_eq!(target.lookup("id").unwrap(), Some(tomb.clone()));
     target.discard("id", tomb.deleted, false).unwrap();
     assert!(target.lookup("id").unwrap().is_none());
+}
+
+// A delta that finds every row to be checked.
+#[cfg(test)]
+fn check(_: i64, _: &str, _: Option<&[String]>, _: &str) -> (Option<Vec<u64>>, Option<Vec<u64>>) {
+    (Some(Vec::new()), None)
 }
 
 #[cfg(test)]

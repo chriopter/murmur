@@ -34,6 +34,7 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
+mod audit;
 mod detector;
 mod dispatch;
 mod handoff;
@@ -79,6 +80,7 @@ struct RepairSweep {
     view: RepairView,
     scans: Vec<Option<u64>>,
     changed: BTreeSet<u64>,
+    // Always false now; a sweep left by an earlier version may say that it was the hourly one.
     full: bool,
 }
 enum ParityWrite {
@@ -1773,6 +1775,14 @@ impl Node {
                 // hourly marker. Treat the first sweep as due.
                 None => (None, Vec::new(), 0, Grace::new()),
             };
+        // An hourly sweep cut short under an earlier version: what it queued stays queued, and the check of every row
+        // is still due.
+        if let Some((sweep, _)) = &mut pending
+            && std::mem::take(&mut sweep.full)
+        {
+            sweep.view.last_full = last_full;
+        }
+        let mut audit: Option<audit::Audit> = None;
         let mut last_expire = Instant::now();
         let mut marked = Instant::now();
         let mut behind = (Instant::now(), 0);
@@ -1843,8 +1853,6 @@ impl Node {
             });
             let live = self.live_members();
             let mut changed = std::mem::take(&mut self.0.links.seen.lock().unwrap().changed);
-            let full = crate::stray::now().saturating_sub(last_full)
-                >= self.full_repair_interval().as_secs() as i64;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1855,12 +1863,7 @@ impl Node {
                     .filter(|(_, (until, _))| *until <= now)
                     .map(|(id, _)| *id),
             );
-            if pending.is_some()
-                || full
-                || roster_changed
-                || live != repaired
-                || !changed.is_empty()
-            {
+            if pending.is_some() || roster_changed || live != repaired || !changed.is_empty() {
                 if pending.is_some() {
                     self.0
                         .links
@@ -1876,7 +1879,7 @@ impl Node {
                         .copied()
                         .filter(|p| live.contains(p) != repaired.contains(p)),
                 );
-                let scans = if full || roster_changed {
+                let scans = if roster_changed {
                     vec![None]
                 } else {
                     changed.iter().copied().map(Some).collect()
@@ -1916,21 +1919,18 @@ impl Node {
                         RepairSweep {
                             scans,
                             changed,
-                            full,
+                            full: false,
                             view: RepairView {
                                 roster: (*roster).clone(),
                                 live: live.clone(),
                                 rules: rules.clone(),
-                                last_full: if full { crate::stray::now() } else { last_full },
+                                last_full,
                             },
                         },
                         next,
                     ));
                 }
                 let (sweep, next_grace) = pending.as_ref().unwrap().clone();
-                // The hourly full sweep checks every stray row with its holders: one line, so a wave of parity
-                // copies explains itself in the journal.
-                let full_started = sweep.full.then(Instant::now);
                 let roster = Arc::new(sweep.view.roster.clone());
                 let live = sweep.view.live.clone();
                 let plan = crate::codec::to_vec(&(&sweep, &next_grace))
@@ -1952,7 +1952,6 @@ impl Node {
                         sweep.scans,
                         previous.as_ref().map(|old| (old.clone(), repaired.clone())),
                         (roster.clone(), live.clone()),
-                        sweep.full,
                         Arc::new(sweep.changed),
                         Arc::new((grace.clone(), next_grace.clone())),
                     )
@@ -1972,18 +1971,53 @@ impl Node {
                     if roster.peers.len() > 1 {
                         self.0.parity_work.notify_one();
                     }
-                    last_full = if current_rules { stamp } else { 0 };
+                    // A round of the full sweep may have ended meanwhile.
+                    last_full = if current_rules {
+                        last_full.max(stamp)
+                    } else {
+                        0
+                    };
                     previous = current_rules.then_some(roster);
                     repaired = live;
                     grace = next_grace;
                     pending = None;
-                    if let Some(started) = full_started {
-                        let queued = self.with_target(|t| t.spread_len()).await.unwrap_or(0);
-                        tracing::info!(
-                            queued,
-                            took_ms = started.elapsed().as_millis() as u64,
-                            "full repair sweep: every stray row queued for a parity check with its holders"
-                        );
+                }
+            }
+            // Every row with its holders, hourly: only while the members are settled (a change queues the rows it
+            // touches first), and never two rounds at once.
+            let settled = pending.is_none() && grace.is_empty() && previous.is_some();
+            let others = roster.peers.len() > 1 && roster.peers.contains_key(&self.id());
+            if !others {
+                audit = None;
+            } else if audit.is_none()
+                && settled
+                && crate::stray::now().saturating_sub(last_full)
+                    >= self.full_repair_interval().as_secs() as i64
+            {
+                match audit::Audit::start(self).await {
+                    Ok(round) => audit = Some(round),
+                    Err(e) => tracing::warn!(%e, "full repair sweep is pending"),
+                }
+            }
+            if let Some(round) = &mut audit
+                && round.tick(self, settled).await
+            {
+                // From its end: a round that takes longer than the interval is not followed by the next at once.
+                last_full = crate::stray::now();
+                audit = None;
+                // With a sweep under way its own end saves the view: until then this round would be done again
+                // after a restart.
+                if let (Some(view), None) = (&previous, &pending) {
+                    let view = RepairView {
+                        roster: (**view).clone(),
+                        live: repaired.clone(),
+                        rules: rules.clone(),
+                        last_full,
+                    };
+                    let saved =
+                        crate::codec::to_vec(&(view, &grace)).expect("serializable repair view");
+                    if let Err(e) = self.parity_write(move |t| t.save_repair_view(&saved)).await {
+                        tracing::warn!(%e, "full repair sweep not noted");
                     }
                 }
             }
@@ -2455,7 +2489,6 @@ impl Node {
         scans: Vec<Option<u64>>,
         old: Option<PlacementView>,
         new: PlacementView,
-        full: bool,
         changed: Arc<BTreeSet<u64>>,
         grace: Arc<(Grace, Grace)>,
     ) -> Result<()> {
@@ -2544,9 +2577,6 @@ impl Node {
                                 let reconnected =
                                     before.iter().any(|p| needs_check(p) && after.contains(p));
                                 before.retain(|p| !needs_check(p));
-                                if full && deferred.is_empty() {
-                                    return (Some(Vec::new()), Some(new_deps));
-                                }
                                 (
                                     (moved || reconnected || hand_back).then_some(before),
                                     (old_deps != new_deps).then_some(new_deps),
@@ -2557,11 +2587,7 @@ impl Node {
                             after,
                             through,
                             REPAIR_BATCH_SIZE,
-                            if full && grace.1.is_empty() {
-                                None
-                            } else {
-                                Some(&compare)
-                            },
+                            &compare,
                             old.is_none(),
                         )
                     })
@@ -9746,7 +9772,6 @@ async fn coalesced_peer_return_and_roster_removal_wake_a_parked_copy() {
             vec![None],
             Some((Arc::new(old), live.clone())),
             (current, live),
-            false,
             Arc::new(BTreeSet::from([far.id()])),
             Default::default(),
         )
