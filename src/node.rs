@@ -7232,6 +7232,9 @@ async fn stop_maintenance(n: &Node) {
     let task = n.0.tasks.lock().unwrap().remove(MAINTENANCE);
     task.abort();
     let _ = task.await;
+    // What it had handed to the writer, or begun on the rows itself, still runs: wait for that too.
+    n.parity_write(|_| Ok(())).await.unwrap();
+    n.with_target(|_| Ok(())).await.unwrap();
 }
 // Gives a node the member list old and checks that it keeps it: a fetch of a newer one that was under way when
 // the maintenance stopped may still land.
