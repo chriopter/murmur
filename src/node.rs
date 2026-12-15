@@ -4896,7 +4896,8 @@ impl Node {
             self.members()
                 .into_iter()
                 .filter(|m| m.id != id && m.live && !roster.is_retired(m.id))
-                .min_by_key(|m| m.name.clone())
+                // Not always the same one: an heir holds a copy of every row addressed to whom it stands in for.
+                .min_by_key(|m| (roster.inherited(m.id), m.name.clone()))
                 .map(|m| m.id)
         }
         .ok_or_else(|| not_connected("no successor"))?;
@@ -11810,5 +11811,34 @@ async fn with_verify_warn_what_does_not_check_is_taken_and_counted() {
     assert!(member.verify_warnings() > before, "not counted");
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
+    }
+}
+
+// Members replaced one after the other: each time a member leaves, its rows go to one that stands in for nobody
+// yet, not to the first by name every time, which then held a copy of every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_removed_one_after_the_other_leave_their_rows_to_different_heirs() {
+    let cfg = test_config("[tables.mail]\ntype='stray'\nparity.nodes=2");
+    let (_dir, leader, nodes) = wan_cluster_of(&["a", "b", "y", "z"], cfg).await;
+    let heirs = |gone: &[&Node]| {
+        let roster = leader.0.links.store.roster();
+        gone.iter()
+            .map(|n| roster.resolve_id(n.id()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    leader.remove("z").await.unwrap();
+    assert_eq!(heirs(&[&nodes[3]]), [nodes[0].id()]);
+    leader.remove("y").await.unwrap();
+    assert_eq!(
+        heirs(&[&nodes[3], &nodes[2]]),
+        [nodes[0].id(), nodes[1].id()]
+    );
+    // An heir that is removed hands on what it inherited, as one.
+    leader.remove("a").await.unwrap();
+    let left = heirs(&[&nodes[3], &nodes[2], &nodes[0]]);
+    assert_eq!(left, [leader.id(), nodes[1].id(), leader.id()]);
+    assert_eq!(leader.0.links.store.roster().inherited(leader.id()), 2);
+    for node in nodes.iter().chain([&leader]) {
+        let _ = node.stop().await;
     }
 }

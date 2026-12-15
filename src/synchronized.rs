@@ -2208,6 +2208,15 @@ impl Roster {
         self.peers.contains_key(&id).then_some(id)
     }
 
+    /// How many retired members this one stands in for, also through one that was retired after it inherited.
+    pub fn inherited(&self, heir: u64) -> usize {
+        self.aliases
+            .keys()
+            .filter_map(|id| id.parse().ok())
+            .filter(|&id| id != heir && self.resolve_id(id) == Some(heir))
+            .count()
+    }
+
     pub fn named_id(&self, name: &str) -> Option<u64> {
         self.aliases
             .get(&format!("name:{name}"))
