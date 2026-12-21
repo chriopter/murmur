@@ -22,8 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  ZIG_VERSION: 0.15.2
-  CARGO_ZIGBUILD_VERSION: 0.24.1
+  ZIG_VERSION: 0.17.1
+  CARGO_ZIGBUILD_VERSION: 0.25.1
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_RELEASE_STRIP: symbols
 
