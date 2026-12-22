@@ -139,7 +139,7 @@ jobs:
               git log --no-merges --reverse --format='- %s (%h)' "$prev..$GITHUB_SHA"
             fi
             echo
-            echo "**Wire version $wire:** nodes of the same wire version run together in one mesh, and a mesh takes this release node by node from any of them (SPEC.md, One version)."
+            echo "**Wire version $wire:** nodes of the same wire version run together in one mesh, and a mesh takes this release node by node from any of them (SPEC.md, One wire version)."
             echo
             echo "**Use it:** \`murmur = { git = \"https://github.com/chriopter/murmur\", tag = \"$TAG\" }\` in Cargo.toml."
             echo

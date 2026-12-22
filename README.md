@@ -197,7 +197,7 @@ murmur status          # members, this node, serving: yes/no (why), the seats an
 <details>
 <summary><b>Upgrading from an earlier version</b></summary>
 
-**Breaking:** this version uses ML-DSA-87 keys and operator authorizations instead of Ed25519 keys and invites. It reads no data dir, key or invite of an earlier version: set up an existing mesh anew, every node with an empty data dir and a new key. Roles and markers (`--role`, `--marker`, 0.2) changed the authorization, the member list and the log again; 0.2 reads a data dir of 0.1 as it is, so a mesh of 0.1 is updated in place: stop every node, start every node on 0.2 (Operations, One version).
+**Breaking:** this version uses ML-DSA-87 keys and operator authorizations instead of Ed25519 keys and invites. It reads no data dir, key or invite of an earlier version: set up an existing mesh anew, every node with an empty data dir and a new key. Roles and markers (`--role`, `--marker`, 0.2) changed the authorization, the member list and the log again; 0.2 reads a data dir of 0.1 as it is, so a mesh of 0.1 is updated in place: stop every node, start every node on 0.2 (Operations, One wire version).
 
 </details>
 
@@ -237,7 +237,7 @@ One `murmur.toml` per node; only `[node]` differs between nodes. The binary read
 | Change a role or markers | operator's machine, then any node | `murmur authorize ... --role learner [--marker backup] --out <file>` without `--via`, then `murmur grant <file>` |
 | Join | new server | `murmur join <file>` with an empty `data_dir`; it catches up on its own |
 | Restart a node | that node | stop the process (the service manager), then `murmur start`; not `murmur leave`, which retires the node for good |
-| Update Murmur | every node | all nodes together; members must run the same version, so no node-by-node updates. First `murmur status` must say `safe to upgrade: yes` |
+| Update Murmur | every node | same wire version (`murmur --version`): node by node, the leader last; another wire version: all nodes together. Before every stop `murmur status` must say `safe to upgrade: yes` |
 | List the members | any node | `murmur members`: id, generation, name, zone, live, retired, role, voter, markers |
 | Retire a dead node | any node | `murmur remove <id> <generation>`, both from `murmur members` |
 | Replace a lost or restored disk | any node, then that server | `murmur remove <id> <generation>`, then a new key, a new authorization and `murmur join <file>` with an empty `data_dir` |
@@ -512,7 +512,7 @@ Local tables (`local.db`), each node's private key, the operator key and the con
 
 Operational rules:
 
-- **One version:** every member runs the same Murmur version. Mixed versions are not supported, so there are no rolling updates: a new version goes on all nodes together. Stop all nodes only when no node joined in the last 5 minutes. From 0.1 to 0.2: stop every node, start every node on 0.2 with its data dir as it is (measured on three voters under load: about 2 s without a leader, nothing lost); nodes of the two versions refuse each other, so a majority must be on 0.2 to serve. Back: stop all, delete `__murm_repair_view` and `__murm_sweep` in each stray.db and the `format` row of `raft_meta` in each synchronized.db, start on 0.1 (only if nobody joined and no grant was applied meanwhile).
+- **One wire version:** builds of the same wire version (`murmur --version`, `murmur::WIRE_VERSION`) run together in one mesh, and a new one goes on node by node: only when `murmur status` says `safe to upgrade: yes`, the leader last, each node serving again before the next is stopped; join no node while the versions are mixed. Nodes of different wire versions refuse each other: such an update goes on all nodes together, and only when no node joined in the last 5 minutes. From 0.1 to 0.2 (another wire version): stop every node, start every node on 0.2 with its data dir as it is (measured on three voters under load: about 2 s without a leader, nothing lost); nodes of the two versions refuse each other, so a majority must be on 0.2 to serve. Back: stop all, delete `__murm_repair_view` and `__murm_sweep` in each stray.db and the `format` row of `raft_meta` in each synchronized.db, start on 0.1 (only if nobody joined and no grant was applied meanwhile).
 - **Lost disk or backup:** a node that lost its data dir, or whose data dir was restored from a backup or VM snapshot, cannot come back as itself. Run `murmur members`, note its id and generation, run `murmur remove <id> <generation>`, then join it with a new key and an empty data dir. Its key alone is of no use.
 - **Founder backup:** a copy of the first node, taken while it was the only member, cannot be detected. Started, it runs a second mesh of its own. Never start one.
 - **Unknown outcome:** a synced write that fails with `TimedOut` may have run (also one the leader confirmed that this follower could not apply in time). It may also still run later, so a read that does not show it proves nothing. Send it again only if it is idempotent: the first statement of the transaction `INSERT OR ABORT INTO ops(id) VALUES(?)` with a client-chosen id, `ops` declared `CREATE TABLE ops(id TEXT PRIMARY KEY NOT NULL)` (without `NOT NULL` a NULL id is taken every time), so a second run fails and changes nothing (`OR ABORT` also holds if the column says `ON CONFLICT IGNORE`; `ON CONFLICT DO NOTHING` does not). `NotConnected` and `WouldBlock` mean it did not run.
@@ -537,7 +537,7 @@ The full list, with the reasons, is in SPEC (Pilot operating rules).
 - Finish a failed leave (a member shown `retired`) before any other membership change; no `forget_local` on a retired node.
 - No name reuse during recovery.
 - Keep clocks on NTP. A correction of minutes or more: set every clock right, stop removed nodes that still hand over, and remove nothing and call no `forget_local` for 48 hours.
-- Update by stopping all nodes, only when `murmur status` says `safe to upgrade: yes`. No rolling updates.
+- Update only when `murmur status` says `safe to upgrade: yes`: node by node, the leader last, when the wire version stays the same; by stopping all nodes when it changes.
 - Receipt ids are chosen before the first try, stable, and `NOT NULL`.
 - During an election (about 6 s) local reads keep working, synced writes fail with a retryable error, and `read_barrier` fails after 5 s.
 - Limits (SPEC): up to about 100 nodes, clock skew well under 25 h, and lost or restored disks never return.
