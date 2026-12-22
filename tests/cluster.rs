@@ -1701,7 +1701,13 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
         }
         let status = command().arg("status").output().unwrap();
         let said = String::from_utf8_lossy(&status.stdout).to_string();
+        let leader = c.nodes[0].leader().and_then(|id| {
+            let members = c.nodes[0].members();
+            let m = members.iter().find(|m| m.id == id)?;
+            Some(format!("leader: {} ({id})", m.name))
+        });
         if !status.status.success()
+            || leader.is_none_or(|l| !said.lines().any(|s| s == l))
             || !said.contains("safe to upgrade: no")
             || !said.contains("joined less than 5 minutes ago")
         {

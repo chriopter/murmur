@@ -253,6 +253,14 @@ async fn status(node: &Node) -> String {
         node.id(),
         node.leaving()
     ));
+    match node.leader() {
+        None => out.push_str("\nleader: none"),
+        Some(id) => {
+            let members = node.members();
+            let name = members.iter().find(|m| m.id == id).map(|m| &*m.name);
+            out.push_str(&format!("\nleader: {} ({id})", name.unwrap_or("?")));
+        }
+    }
     let mode = if node.verify_enforced() {
         "enforce"
     } else {

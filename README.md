@@ -188,7 +188,7 @@ murmur leader-handoff  # this node, if it leads, hands leadership to the nearest
 murmur members         # id, generation, name, zone, live, retired, role, voter, markers of every member
 murmur grant fra-9.auth # a member's role and markers, from an authorization without --via (murmur authorize ... --role learner)
 murmur remove <id> <generation>  # retire a dead node: that admission of it only
-murmur status          # members, this node, serving: yes/no (why), the seats and whether they survive the loss of any one zone, every table (what it is, why, where it lives, what does not fit), and "safe to upgrade: yes/no" with the reasons
+murmur status          # members, this node, the leader, serving: yes/no (why), the seats and whether they survive the loss of any one zone, every table (what it is, why, where it lives, what does not fit), and "safe to upgrade: yes/no" with the reasons
 ```
 
 </details>
