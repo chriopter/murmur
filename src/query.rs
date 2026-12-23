@@ -253,6 +253,8 @@ impl Query {
         let mut batches = Batches::default();
         let mut left = rest.take().unwrap_or_default();
         let relation = self.relation(db)?;
+        // The third column below is this side's own: an order by it is refused, as everywhere else.
+        db.prepare_cached(&self.sql(&relation, "")).map_err(err)?;
         loop {
             if !left.ids.is_empty() {
                 let mut by_id = db
@@ -847,6 +849,22 @@ mod answer_tests {
                 let ids: std::collections::BTreeSet<_> = parts.iter().map(|r| &r.id).collect();
                 assert_eq!((ids.len(), parts.len() as i64), (parts.len(), take.min(14)));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_by_a_column_that_is_not_there_is_refused() {
+        let (_dir, _db, readers, mut query) = store(1, 2);
+        let readers = Arc::new(readers);
+        for order in ["3", "3 DESC"] {
+            query.order = order.into();
+            let answer = readers.answer(query.clone(), Ok, |_| std::future::ready(Ok(())));
+            let answer = answer.await.unwrap_err();
+            let visit = readers
+                .snapshot(|db| query.visit(db, |_| Ok(())))
+                .unwrap_err();
+            assert!(answer.to_string().contains("out of range"), "{answer}");
+            assert_eq!(answer.to_string(), visit.to_string());
         }
     }
 
