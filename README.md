@@ -358,6 +358,8 @@ let page = node
 if !page.complete { /* some holder was unreachable; retry or show what you have */ }
 ```
 
+The order must be the same each time it is evaluated: with `random()`, an answer of more than 4,096 rows from one member misses some of them.
+
 Deletes:
 
 ```rust

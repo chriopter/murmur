@@ -3017,6 +3017,10 @@ impl Node {
     }
     /// Filter the declared SQL columns on the hinted names or decimal IDs (including heirs).
     /// Empty hints scan all reachable members.
+    ///
+    /// `order_by` must put the same rows in the same order every time it is evaluated. A member reads more than 4096
+    /// rows page by page and orders them anew for each: with `random()`, say, some rows of a larger answer are missing,
+    /// though it says `complete`.
     pub async fn query_stray(
         &self,
         table: &str,
