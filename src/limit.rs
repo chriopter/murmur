@@ -3,20 +3,18 @@
 //! Work beyond a limit waits without a thread, without a lock and without a database. Three rules keep nodes from
 //! waiting for each other:
 //! - What this node asks for itself and what it answers for others have separate limits.
-//! - A slot is held for work on a database only, never while another member is waited for.
-//! - Writes, Raft and repair take no slot of either.
+//! - A slot and its thread are held for work on a database only, never while a member or a receiver is waited for.
+//! - Writes, Raft and repair take no slot of a query, and a query cannot take all blocking threads (`MOST`).
 use crate::{Result, err};
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc::Sender, mpsc::error::TrySendError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// The most queries at once, own and answered ones each: both together leave half of Tokio's 512 blocking threads to
+/// everything else.
+pub(crate) const MOST: usize = 128;
 
 #[derive(Clone)]
 pub(crate) struct Limit(Arc<Semaphore>);
-
-/// A place under a `Limit`, given back when dropped.
-pub(crate) struct Slot {
-    limit: Limit,
-    permit: Option<OwnedSemaphorePermit>,
-}
 
 impl Limit {
     pub fn new(at_once: usize) -> Self {
@@ -24,16 +22,14 @@ impl Limit {
     }
 
     /// The next free slot, in the order asked. A caller that gives up leaves the queue.
-    pub async fn slot(&self) -> Slot {
-        Slot {
-            limit: self.clone(),
-            permit: Some(self.permit().await),
-        }
-    }
-
-    async fn permit(&self) -> OwnedSemaphorePermit {
+    pub async fn slot(&self) -> OwnedSemaphorePermit {
         let permit = self.0.clone().acquire_owned().await;
         permit.expect("a limit is never closed")
+    }
+
+    /// A slot if one is free now.
+    pub fn try_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.0.clone().try_acquire_owned().ok()
     }
 
     /// `work` on a blocking thread, once there is a slot. Work under way keeps its slot to its end, also when the
@@ -57,28 +53,11 @@ impl Limit {
     }
 }
 
-impl Slot {
-    /// Send from a blocking thread. While the receiver is behind, others may have the slot.
-    pub fn send<T>(&mut self, to: &Sender<T>, item: T) -> Result<()> {
-        match to.try_send(item) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Closed(_)) => Err(err("the query was given up")),
-            Err(TrySendError::Full(item)) => {
-                self.permit = None;
-                to.blocking_send(item).map_err(err)?;
-                let runtime = tokio::runtime::Handle::current();
-                self.permit = Some(runtime.block_on(self.limit.permit()));
-                Ok(())
-            }
-        }
-    }
-}
-
 /// How many queries at once when the config does not say: twice the cores this process may use (a CPU quota counts),
-/// at least 8, as a query may also wait for the disk.
+/// at least 8, as a query may also wait for the disk, and at most `MOST`.
 pub(crate) fn default_queries() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    (2 * cores).max(8)
+    (2 * cores).clamp(8, MOST)
 }
 
 #[cfg(test)]
@@ -119,26 +98,8 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn a_slow_receiver_does_not_keep_the_slot() {
-        let limit = Limit::new(1);
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let mut slot = limit.slot().await;
-        let sender = tokio::task::spawn_blocking(move || {
-            for n in 0..3 {
-                slot.send(&tx, n)?;
-            }
-            Ok::<_, std::io::Error>(())
-        });
-        // Nobody receives yet: the one slot is there for somebody else.
-        tokio::time::timeout(Duration::from_secs(5), limit.run(|| Ok(())))
-            .await
-            .unwrap()
-            .unwrap();
-        for n in 0..3 {
-            assert_eq!(rx.recv().await, Some(n));
-        }
-        sender.await.unwrap().unwrap();
-        assert_eq!(limit.free(), 1);
+    #[test]
+    fn the_default_leaves_threads_to_everything_else() {
+        assert!((8..=MOST).contains(&default_queries()));
     }
 }

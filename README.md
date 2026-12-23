@@ -505,7 +505,7 @@ Local tables (`local.db`), each node's private key, the operator key and the con
 <summary><b>Limits</b></summary>
 
 - **Size:** built for up to about 100 nodes; every node keeps a link to every other node.
-- **Queries at once:** a node works on `[node] queries` stray queries of its own and as many for other members at a time (default: twice its cores, at least 8); more wait their turn. Under a CPU quota on a machine with many cores, whole cores (a cpuset) are still the better choice.
+- **Queries at once:** a node works on `[node] queries` stray queries of its own and as many for other members at a time (default: twice its cores, at least 8, at most 128); more wait their turn. A long answer (over about 3.6 MB from one member) fails when it is not taken for 30 s, or takes over 5 minutes. Under a CPU quota on a machine with many cores, whole cores (a cpuset) are still the better choice.
 - **Synced writes:** all pass through one leader; keep synced tables for rare, small writes.
 - **Stray rows are never changed:** a row that changes belongs in a synced table.
 - **Power loss:** SQLite runs in WAL mode with `synchronous=NORMAL`; a crashed process loses nothing, but a power cut can drop a node's last commits. Synced data survives as long as a majority of voters kept it.

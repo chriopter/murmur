@@ -114,7 +114,7 @@ pub struct NodeConfig {
     pub key: PathBuf,
     /// How many queries over stray rows work on this node's databases at once: its own and those it answers for
     /// other members are counted apart, each up to this number. More wait, without a thread. Not set: twice the
-    /// cores the process may use (a CPU quota counts), at least 8. At most 256. Writes and Raft have no part in it.
+    /// cores the process may use (a CPU quota counts), at least 8. At most 128. Writes and Raft have no part in it.
     #[serde(default)]
     pub queries: Option<std::num::NonZeroU8>,
 }
@@ -482,6 +482,16 @@ impl Config {
     /// The settings `redundancy` derives (`voters`, the parity of stray tables without one), checked against the
     /// overrides; then `validate`. Without `redundancy`, a config that sets `voters` reads as before.
     pub(crate) fn resolve(&mut self) -> Result<()> {
+        if self
+            .node
+            .queries
+            .is_some_and(|n| usize::from(n.get()) > crate::limit::MOST)
+        {
+            return Err(err(format!(
+                "node.queries is at most {}",
+                crate::limit::MOST
+            )));
+        }
         let c = &mut self.cluster;
         if c.redundancy == Some(0) {
             return Err(err("cluster.redundancy is at least 1"));
@@ -958,5 +968,7 @@ fn the_number_of_queries_at_once_is_a_setting() {
     assert_eq!(queries("# queries = 8").unwrap(), None);
     assert_eq!(queries("queries = 3").unwrap(), Some(3));
     assert!(queries("queries = 0").is_err());
+    assert_eq!(queries("queries = 128").unwrap(), Some(128));
+    assert!(queries("queries = 129").is_err());
     assert!(queries("queries = 1000").is_err());
 }

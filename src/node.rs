@@ -226,9 +226,10 @@ struct Inner {
     target: Arc<Mutex<Target>>,
     repair_reader: Mutex<Target>,
     query_readers: Arc<crate::query::Readers>,
-    // Database work of this node's queries, and of those it answers (itself included).
+    // Database work of this node's queries; of those it answers (itself included): `Readers::answering`.
     asking: crate::limit::Limit,
-    answering: crate::limit::Limit,
+    // Members' lookups of one row, a delete's among them: not behind their queries.
+    lookups: crate::limit::Limit,
     // In front of `target`: whoever is not next waits for it without a thread.
     target_line: crate::limit::Limit,
     // The DDL of a query's workspace, by stray table.
@@ -732,7 +733,7 @@ impl Node {
                 queries,
             )),
             asking: crate::limit::Limit::new(queries),
-            answering: crate::limit::Limit::new(queries),
+            lookups: crate::limit::Limit::new(2),
             target_line: crate::limit::Limit::new(2),
             workspaces,
             cfg,
@@ -2973,6 +2974,7 @@ impl Node {
     async fn deleted_ids(&self, ids: Vec<String>) -> Result<Vec<String>> {
         let readers = self.0.query_readers.clone();
         self.0
+            .query_readers
             .answering
             .run(move || readers.snapshot(|db| crate::query::deleted_ids(db, &ids)))
             .await
@@ -2988,21 +2990,8 @@ impl Node {
         F: Future<Output = Result<()>> + Send,
     {
         if peer == self.id() {
-            let readers = self.0.query_readers.clone();
-            let query = query.clone();
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<Row>>>(4);
-            let mut slot = self.0.answering.slot().await;
-            tokio::task::spawn_blocking(move || {
-                let read = readers.snapshot(|db| query.pages(db, |b| slot.send(&tx, Ok(b))));
-                drop(slot);
-                if let Err(e) = read {
-                    let _ = tx.blocking_send(Err(e));
-                }
-            });
-            while let Some(batch) = rx.recv().await {
-                visit(batch?).await?;
-            }
-            return Ok(());
+            let readers = &self.0.query_readers;
+            return readers.answer(query.clone(), Ok, visit).await;
         }
         let packet = Packet {
             method: String::new(),
@@ -11944,7 +11933,10 @@ fn many_queries_at_once_do_not_take_the_threads_that_answer_them() {
         .await
         .expect("the queries wait for each other");
         for n in [&leader, &others[0], &others[1]] {
-            assert_eq!((n.0.asking.free(), n.0.answering.free()), (4, 4));
+            assert_eq!(
+                (n.0.asking.free(), n.0.query_readers.answering.free()),
+                (4, 4)
+            );
         }
     });
     // Queries stuck for good would hold up the runtime's end too.
@@ -11978,13 +11970,19 @@ async fn writes_go_on_while_queries_have_every_slot() {
     let (_dir, leader, others) = limited_cluster(2).await;
     let mut held = Vec::new();
     for n in [&leader, &others[0], &others[1]] {
-        for limit in [&n.0.asking, &n.0.answering] {
+        for limit in [&n.0.asking, &n.0.query_readers.answering] {
             held.push(limit.slot().await);
             held.push(limit.slot().await);
         }
     }
     let query = || leader.query_stray("mail", "", &[], "id", 100, &[]);
     assert!(timeout(Duration::from_millis(300), query()).await.is_err());
+    // A row only another node holds: the delete looks it up there first.
+    let delete = leader.delete_stray("mail", "two-0");
+    timeout(Duration::from_secs(5), delete)
+        .await
+        .expect("a delete waits for a query's slot")
+        .unwrap();
     timeout(Duration::from_secs(10), async {
         for n in [&leader, &others[0], &others[1]] {
             let id = format!("while-{}", n.0.peer.name);
@@ -12000,6 +11998,96 @@ async fn writes_go_on_while_queries_have_every_slot() {
     // The queries given up have left the queue.
     held.clear();
     let page = timeout(Duration::from_secs(10), query()).await.unwrap();
-    assert_eq!(page.unwrap().rows.len(), 18);
-    assert_eq!((leader.0.asking.free(), leader.0.answering.free()), (2, 2));
+    assert_eq!(page.unwrap().rows.len(), 17);
+    assert_eq!(
+        (
+            leader.0.asking.free(),
+            leader.0.query_readers.answering.free()
+        ),
+        (2, 2)
+    );
+}
+
+// Two nodes ask each other for answers of many pages, and nobody takes them: more queries than there are blocking
+// threads. Writes, deletes and Raft go on at all nodes meanwhile, and the answers are whole once they are taken.
+#[test]
+fn slow_receivers_of_long_answers_hold_up_nobody() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(24)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_dir, leader, others) = limited_cluster(4).await;
+        let nodes = [&leader, &others[0], &others[1]];
+        for n in &others {
+            for i in 0..12 {
+                let mut row = test_row(&format!("long-{}-{i:02}", n.0.peer.name));
+                row.value = "x".repeat(950 * 1024);
+                n.put_stray("mail", row, &[&n.0.peer.name]).await.unwrap();
+            }
+        }
+        let query = crate::query::Query {
+            table: "mail".into(),
+            predicate: "id LIKE 'long-%'".into(),
+            params: vec![],
+            order: "id".into(),
+            take: 100,
+        };
+        let (open, gate) = watch::channel(false);
+        let mut answers = tokio::task::JoinSet::new();
+        for i in 0..120 {
+            // In both directions, and each its own rows too.
+            let (node, peer) = (others[i % 2].clone(), others[i / 2 % 2].id());
+            let (query, gate) = (query.clone(), gate.clone());
+            answers.spawn(async move {
+                let ids = Mutex::new(Vec::new());
+                node.visit_peer(peer, &query, |rows| {
+                    ids.lock().unwrap().extend(rows.into_iter().map(|r| r.id));
+                    let mut gate = gate.clone();
+                    async move { gate.wait_for(|open| *open).await.map(|_| ()).map_err(err) }
+                })
+                .await
+                .map(|()| ids.into_inner().unwrap())
+            });
+        }
+        sleep(Duration::from_secs(2)).await;
+        timeout(Duration::from_secs(20), async {
+            for n in nodes {
+                let name = &n.0.peer.name;
+                n.put_stray("mail", test_row(&format!("new-{name}")), &[name])
+                    .await
+                    .unwrap();
+                n.execute_synced(&format!("CREATE TABLE \"new-{name}\"(id INTEGER)"), &[])
+                    .await
+                    .unwrap();
+                n.read_barrier().await.unwrap();
+            }
+            for id in ["two-0", "three-0", "fra-1-0"] {
+                leader.delete_stray("mail", id).await.unwrap();
+            }
+        })
+        .await
+        .expect("slow receivers hold up a write");
+        for n in &others {
+            let readers = &n.0.query_readers;
+            assert_eq!((readers.answering.free(), readers.long.free()), (4, 0));
+        }
+        open.send(true).unwrap();
+        timeout(Duration::from_secs(60), async {
+            while let Some(answer) = answers.join_next().await {
+                let ids = answer.unwrap().unwrap();
+                assert_eq!(ids.len(), 12);
+                assert!(ids.is_sorted());
+            }
+        })
+        .await
+        .expect("the nodes wait for each other");
+        for n in &others {
+            let readers = &n.0.query_readers;
+            assert_eq!((readers.answering.free(), readers.long.free()), (4, 4));
+        }
+    });
+    runtime.shutdown_background();
 }

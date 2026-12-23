@@ -417,21 +417,24 @@ impl Mesh for Node {
         let query: crate::query::Query =
             crate::codec::from_slice(&req.get_ref().data).map_err(invalid)?;
         let readers = self.0.query_readers.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        let mut slot = self.0.answering.slot().await;
-        tokio::task::spawn_blocking(move || {
-            let read = readers.snapshot(|db| {
-                query.pages(db, |batch| {
-                    let packet = Packet {
-                        method: String::new(),
-                        data: crate::codec::to_vec(&batch)?,
-                    };
-                    slot.send(&tx, Ok(packet))
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let packet = |batch: Vec<Row>| {
+                Ok(Packet {
+                    method: String::new(),
+                    data: crate::codec::to_vec(&batch)?,
                 })
+            };
+            let answer = readers.answer(query, packet, |packet| async {
+                tx.send(Ok(packet)).await.map_err(err)
             });
-            drop(slot);
-            if let Err(e) = read {
-                let _ = tx.blocking_send(Err(io_to_status(e)));
+            let failure = tokio::select! {
+                answer = answer => answer.err(),
+                // Nobody waits for it any more: its place, its snapshot and its turn go to the next.
+                _ = tx.closed() => None,
+            };
+            if let Some(e) = failure {
+                let _ = tx.send(Err(io_to_status(e))).await;
             }
         });
         Ok(Response::new(Box::pin(
@@ -1053,10 +1056,10 @@ impl Node {
             }
             "lookup" => {
                 let id: String = arg!();
-                // One of maybe many readers: it does not stand in line with this node's own work on the store.
+                // A delete at another member asks this too: not behind queries, and not in this node's own line.
                 let target = self.0.target.clone();
                 let read = move || target.lock().unwrap().lookup(&id);
-                reply!(self.0.answering.run(read).await?)
+                reply!(self.0.lookups.run(read).await?)
             }
             _ => Err(err("unknown method")),
         }
