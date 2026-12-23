@@ -10,8 +10,9 @@ use std::{
 };
 use tokio::time::Instant;
 
-/// A receiver that takes nothing for this long has given up its answer, and no answer keeps its snapshot for longer
-/// than `LONGEST`: the WAL holds what a snapshot needs.
+/// A receiver that takes nothing for `STALLED` has given up an answer that keeps its snapshot, and none keeps it for
+/// longer than `LONGEST`: the WAL holds what a snapshot needs. (A read under way is finished.) The last part, which
+/// needs no snapshot any more, may wait for `LONGEST` a batch.
 const STALLED: Duration = Duration::from_secs(30);
 const LONGEST: Duration = Duration::from_secs(300);
 
@@ -92,62 +93,97 @@ impl Readers {
         T: Send + 'static,
         F: Future<Output = Result<()>>,
     {
+        let late = || err("the answer to a query was not taken in time");
         let query = Arc::new(query);
         let mut place = None;
-        let mut started = Instant::now();
-        let mut at = None;
+        let mut open: Option<Snapshot> = None;
         loop {
+            let until = open.as_ref().map(|o| o.since + self.longest);
             let (readers, asked) = (self.clone(), query.clone());
-            let read = move || {
-                let (db, offset) = match at {
-                    Some(at) => at,
+            let read = self.answering.run(move || {
+                let mut open = match open {
+                    Some(open) => open,
                     None => {
                         let db = readers.take()?;
                         db.execute_batch("BEGIN").map_err(err)?;
-                        (db, 0)
+                        Snapshot {
+                            db,
+                            since: Instant::now(),
+                            rest: None,
+                        }
                     }
                 };
-                let (batches, next) = asked.part(&db, offset)?;
+                let batches = asked.part(&open.db, &mut open.rest)?;
                 let batches = batches
                     .into_iter()
                     .map(encode)
                     .collect::<Result<Vec<_>>>()?;
-                let Some(offset) = next else {
-                    db.execute_batch("COMMIT").map_err(err)?;
-                    readers.give_back(db);
-                    return Ok((batches, None));
-                };
-                Ok((batches, Some((db, offset))))
+                if open.rest.is_some() {
+                    return Ok((batches, Some(open)));
+                }
+                open.db.execute_batch("COMMIT").map_err(err)?;
+                readers.give_back(open.db);
+                Ok((batches, None))
+            });
+            let batches;
+            (batches, open) = match until {
+                // Waiting for a slot counts too: a read that has not begun is dropped with its snapshot.
+                Some(until) if Instant::now() < until => tokio::time::timeout_at(until, read)
+                    .await
+                    .map_err(|_| late())??,
+                Some(_) => return Err(late()),
+                None => read.await?,
             };
-            let (batches, next) = self.answering.run(read).await?;
-            at = next;
-            if at.is_some() && place.is_none() {
+            if open.is_none() {
+                // Without a snapshot the place is another answer's, however long this receiver takes.
+                place = None;
+            } else if place.is_none() {
                 place = self.long.try_slot();
                 if place.is_none() {
                     // Nothing is sent yet: wait without the snapshot, and read again from a new one.
-                    at = None;
                     drop(batches);
+                    open = None;
                     place = Some(self.long.slot().await);
-                    started = Instant::now();
                     continue;
                 }
             }
             for batch in batches {
-                if at.is_none() {
-                    // The last part: no snapshot is left that waiting could hold.
-                    send(batch).await?;
-                    continue;
+                let now = Instant::now();
+                let until = match &open {
+                    Some(open) => (now + self.stalled).min(open.since + self.longest),
+                    None => now + self.longest,
+                };
+                // `timeout_at` alone lets a send that is ready at once pass, however late it is.
+                if now >= until {
+                    return Err(late());
                 }
-                let until = (Instant::now() + self.stalled).min(started + self.longest);
                 tokio::time::timeout_at(until, send(batch))
                     .await
-                    .map_err(|_| err("the answer to a query was not taken in time"))??;
+                    .map_err(|_| late())??;
             }
-            if at.is_none() {
+            if open.is_none() {
                 return Ok(());
             }
         }
     }
+}
+
+/// What a long answer keeps between its parts.
+struct Snapshot {
+    // In its transaction.
+    db: Connection,
+    since: Instant,
+    rest: Option<Rest>,
+}
+
+/// The rows of an answer after its first part.
+struct Rest {
+    // The next rows' ids, in the query's order.
+    ids: std::collections::VecDeque<Value>,
+    // How many rows are listed in `ids` or were sent.
+    listed: i64,
+    // `ids` ends with the query's last row.
+    all: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -162,13 +198,12 @@ pub(crate) const PAGE_LIMIT: i64 = 4096;
 
 impl Query {
     pub fn visit(&self, db: &Connection, mut emit: impl FnMut(Row) -> Result<()>) -> Result<()> {
-        self.scan(db, 0, |row| emit(row).map(|()| true)).map(|_| ())
+        self.scan(db, |row| emit(row).map(|()| true)).map(|_| ())
     }
-    /// The rows from `offset` on, until `emit` does not take one (false). Then: that row's offset.
+    /// The rows in order, until `emit` does not take one (false). Then: how many it took.
     fn scan(
         &self,
         db: &Connection,
-        mut offset: i64,
         mut emit: impl FnMut(Row) -> Result<bool>,
     ) -> Result<Option<i64>> {
         db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
@@ -191,6 +226,7 @@ impl Query {
             relation.table
         );
         let mut stmt = db.prepare_cached(&sql).map_err(err)?;
+        let mut offset = 0;
         loop {
             let page = (take - offset).min(PAGE_LIMIT);
             let bounds = [Value::Integer(page), Value::Integer(offset)];
@@ -218,31 +254,108 @@ impl Query {
         }
         Ok(None)
     }
-    /// The next batches from `offset` on, and where the part after them begins, if there is one. Most answers are one
-    /// part; reading several batches at a time keeps a long one from running its statement for each.
-    fn part(&self, db: &Connection, offset: i64) -> Result<(Vec<Vec<Row>>, Option<i64>)> {
+    /// The next batches of the answer, and in `rest` what comes after them. The first part runs the query as it is; if
+    /// there is more, the ids of the remaining rows are listed once, and later parts read them by id. Running the query
+    /// again for every part would read, and often sort, all rows each time.
+    fn part(&self, db: &Connection, rest: &mut Option<Rest>) -> Result<Vec<Vec<Row>>> {
+        let mut batches = Batches::default();
+        let Some(later) = rest else {
+            let sent = self.scan(db, |row| Ok(batches.add(row).is_none()))?;
+            *rest = sent.map(|listed| Rest {
+                ids: Default::default(),
+                listed,
+                all: false,
+            });
+            return Ok(batches.finish());
+        };
+        let relation = Relation::load(db, &self.table)?;
+        let mut by_id = db
+            .prepare_cached(&format!(
+                "SELECT {}||char(0)||id,{} FROM {} WHERE id=?",
+                literal(&self.table),
+                relation.payload(),
+                relation.table
+            ))
+            .map_err(err)?;
+        loop {
+            let Some(id) = later.ids.pop_front() else {
+                if later.all {
+                    break;
+                }
+                self.list(db, &relation, later)?;
+                continue;
+            };
+            let row = by_id
+                .query_row([&id], |r| {
+                    Ok(Row {
+                        id: r.get(0)?,
+                        value: r.get(1)?,
+                        blob: None,
+                    })
+                })
+                .map_err(err)?;
+            if batches.add(row).is_some() {
+                later.ids.push_front(id);
+                return Ok(batches.finish());
+            }
+        }
+        *rest = None;
+        Ok(batches.finish())
+    }
+    /// The ids of the rows after those `rest` had, in the query's order.
+    fn list(&self, db: &Connection, relation: &Relation, rest: &mut Rest) -> Result<()> {
+        // What one answer keeps in memory of a very long rest.
+        const IDS: i64 = 64 * 1024;
+        let count = (self.take - rest.listed).min(IDS);
+        let sql = format!(
+            "SELECT id FROM {} WHERE ({}) ORDER BY {}, id LIMIT ? OFFSET ?",
+            relation.table, self.predicate, self.order
+        );
+        let bounds = [Value::Integer(count), Value::Integer(rest.listed)];
+        let bindings = self.params.iter().map(|p| &p.0).chain(&bounds);
+        rest.ids = db
+            .prepare_cached(&sql)
+            .map_err(err)?
+            .query_map(params_from_iter(bindings), |r| r.get(0))
+            .map_err(err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)?;
+        let found = rest.ids.len() as i64;
+        rest.listed += found;
+        rest.all = found < count || rest.listed == self.take;
+        Ok(())
+    }
+}
+
+/// Rows in batches of about 900 KB, as many as one part has.
+#[derive(Default)]
+struct Batches {
+    done: Vec<Vec<Row>>,
+    batch: Vec<Row>,
+    size: usize,
+}
+impl Batches {
+    /// The row back if this part is full.
+    fn add(&mut self, row: Row) -> Option<Row> {
         const BATCH: usize = 900 * 1024;
         const BATCHES: usize = 4;
-        let mut batches = Vec::new();
-        let mut batch = Vec::new();
-        let mut size = 0;
-        let next = self.scan(db, offset, |row| {
-            let bytes = row.id.len() + row.value.len() + 32;
-            if !batch.is_empty() && size + bytes >= BATCH {
-                batches.push(std::mem::take(&mut batch));
-                size = 0;
-                if batches.len() == BATCHES {
-                    return Ok(false);
-                }
-            }
-            size += bytes;
-            batch.push(row);
-            Ok(true)
-        })?;
-        if !batch.is_empty() {
-            batches.push(batch);
+        let bytes = row.id.len() + row.value.len() + 32;
+        if !self.batch.is_empty() && self.size + bytes >= BATCH {
+            self.done.push(std::mem::take(&mut self.batch));
+            self.size = 0;
         }
-        Ok((batches, next))
+        if self.done.len() == BATCHES {
+            return Some(row);
+        }
+        self.size += bytes;
+        self.batch.push(row);
+        None
+    }
+    fn finish(mut self) -> Vec<Vec<Row>> {
+        if !self.batch.is_empty() {
+            self.done.push(self.batch);
+        }
+        self.done
     }
 }
 
@@ -539,5 +652,137 @@ mod answer_tests {
         let answer = Arc::new(readers).answer(query, Ok, slowly).await;
         assert!(answer.unwrap_err().to_string().contains("in time"));
         unpinned(&db).await;
+    }
+
+    // Which row a batch of `store`'s begins with: 500 KB rows are a batch each, four batches a part.
+    fn first(rows: &[Row]) -> usize {
+        rows[0].id.split_once('\0').unwrap().1.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn receivers_that_hang_at_the_end_hold_up_no_other_answer() {
+        let (_dir, db, mut readers, query) = store(1, 6);
+        readers.longest = Duration::from_millis(1500);
+        let readers = Arc::new(readers);
+        let (at_end, mut hangs) = tokio::sync::mpsc::unbounded_channel();
+        let hanging = tokio::spawn({
+            let (readers, query) = (readers.clone(), query.clone());
+            async move {
+                let send = |rows: Vec<Row>| {
+                    let last = first(&rows) >= 4;
+                    let at_end = at_end.clone();
+                    async move {
+                        if last {
+                            at_end.send(()).unwrap();
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(())
+                    }
+                };
+                readers.answer(query, Ok, send).await
+            }
+        });
+        hangs.recv().await.unwrap();
+        unpinned(&db).await;
+        let next = readers.answer(query, Ok, |_| async { Ok(()) });
+        tokio::time::timeout(Duration::from_secs(1), next)
+            .await
+            .expect("a receiver that hangs keeps the place")
+            .unwrap();
+        // It ends too, some time.
+        let hung = tokio::time::timeout(Duration::from_secs(5), hanging).await;
+        let hung = hung.expect("hangs for good").unwrap();
+        assert!(hung.unwrap_err().to_string().contains("in time"));
+        assert_eq!((readers.answering.free(), readers.long.free()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_does_not_wait_for_a_slot_beyond_its_time() {
+        let (_dir, db, mut readers, query) = store(1, 30);
+        readers.longest = Duration::from_millis(400);
+        let readers = Arc::new(readers);
+        let taken = Arc::new(Mutex::new(None));
+        let (others, slots) = (taken.clone(), readers.answering.clone());
+        let answer = readers.answer(query, Ok, move |_| {
+            let (others, slots) = (others.clone(), slots.clone());
+            async move {
+                let free = slots.try_slot();
+                others.lock().unwrap().get_or_insert_with(|| free.unwrap());
+                Ok(())
+            }
+        });
+        let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+        let answer = answer.expect("waits for a slot with its snapshot");
+        assert!(answer.unwrap_err().to_string().contains("in time"));
+        unpinned(&db).await;
+        assert_eq!(readers.long.free(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_receiver_that_is_always_ready_does_not_stretch_the_time() {
+        let (_dir, db, mut readers, query) = store(1, 30);
+        readers.longest = Duration::from_millis(300);
+        let mut sent = 0;
+        let answer = Arc::new(readers)
+            .answer(query, Ok, |_| {
+                sent += 1;
+                std::thread::sleep(Duration::from_millis(50));
+                std::future::ready(Ok(()))
+            })
+            .await;
+        assert!(answer.unwrap_err().to_string().contains("in time"));
+        assert!(sent < 15, "{sent}");
+        unpinned(&db).await;
+    }
+
+    #[tokio::test]
+    async fn parts_come_in_the_order_of_the_query() {
+        let (_dir, db, readers, mut query) = store(2, 30);
+        db.execute_batch(
+            "ALTER TABLE mail ADD COLUMN kind TEXT COLLATE NOCASE;
+            ALTER TABLE mail ADD COLUMN rank;
+            UPDATE mail SET kind=CASE id%4 WHEN 0 THEN 'a' WHEN 1 THEN 'A' WHEN 2 THEN 'b' END,
+                rank=CASE id%3 WHEN 0 THEN id/5 WHEN 1 THEN id*1.5 ELSE 'r'||id%2 END",
+        )
+        .unwrap();
+        let readers = Arc::new(readers);
+        for (order, predicate, take) in [
+            ("id", "1", 1000),
+            ("id DESC", "id <> ?", 1000),
+            ("kind, rank DESC", "id <> ?1", 1000),
+            ("rank DESC NULLS LAST, kind", "kind IS NOT ?", 1000),
+            ("length(value), id%7", "1", 13),
+            ("kind DESC", "1", 12),
+        ] {
+            query.order = order.into();
+            query.predicate = predicate.into();
+            query.params = match predicate.contains('?') {
+                true => vec![Bound(Value::Text("007".into()))],
+                false => vec![],
+            };
+            query.take = take;
+            let mut whole = Vec::new();
+            let mut take_all = |row| {
+                whole.push(row);
+                Ok(())
+            };
+            // Not `db`: it still has the statements of before the new columns.
+            readers
+                .snapshot(|db| query.visit(db, &mut take_all))
+                .unwrap();
+            let mut parts = Vec::new();
+            let send = |rows: Vec<Row>| {
+                parts.extend(rows);
+                std::future::ready(Ok(()))
+            };
+            readers.answer(query.clone(), Ok, send).await.unwrap();
+            let ids = |rows: &[Row]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+            assert_eq!(ids(&whole), ids(&parts), "{order}");
+            assert!(
+                whole.len() > 8 && whole == parts,
+                "{order}: {} rows",
+                whole.len()
+            );
+        }
     }
 }
