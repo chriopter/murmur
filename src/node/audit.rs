@@ -276,17 +276,23 @@ mod tests {
             .unwrap();
         let held = rows.len() as u32;
         let rows = rows.into_iter().map(|(_, r)| r).collect::<Vec<_>>();
-        // One of the holders lacks these rows, and cannot take them for now.
+        // One of the holders lacks these rows, and cannot take them for now. By id: its slots may be other rows'.
+        let ids = rows
+            .iter()
+            .map(|r| format!("'{}'", r.row.id.replace('\0', "'||char(0)||'")))
+            .collect::<Vec<_>>()
+            .join(",");
         let holder = nodes[1].connection().unwrap();
         holder
-            .execute_batch(
+            .execute_batch(&format!(
                 "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;
                 CREATE TRIGGER stray.full_disk BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'full'); END;
-                DELETE FROM stray.mail WHERE 'mail'||char(0)||id IN (SELECT id FROM stray.records WHERE slot<=64);
-                DELETE FROM stray.records WHERE slot<=64;
-                COMMIT;",
-            )
+                DELETE FROM stray.mail WHERE 'mail'||char(0)||id IN ({ids});
+                DELETE FROM stray.records WHERE id IN ({ids});
+                COMMIT;"
+            ))
             .unwrap();
+        assert_eq!(count(&nodes[1], LIVE), 601 - held);
         nodes[2].merge_batch(rows).await.unwrap();
         nodes[2]
             .parity_write(|t| t.clear_copy_work())
