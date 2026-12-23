@@ -176,13 +176,14 @@ struct Snapshot {
     rest: Option<Rest>,
 }
 
-/// The rows of an answer after its first part.
+/// The rows of an answer after the parts it had.
+#[derive(Default)]
 struct Rest {
     // The next rows' ids, in the query's order.
     ids: std::collections::VecDeque<Value>,
-    // How many rows are listed in `ids` or were sent.
-    listed: i64,
-    // `ids` ends with the query's last row.
+    // The rows of the pages read: those in `ids`, and all before them.
+    offset: i64,
+    // No page is left.
     all: bool,
 }
 
@@ -198,133 +199,103 @@ pub(crate) const PAGE_LIMIT: i64 = 4096;
 
 impl Query {
     pub fn visit(&self, db: &Connection, mut emit: impl FnMut(Row) -> Result<()>) -> Result<()> {
-        self.scan(db, |row| emit(row).map(|()| true)).map(|_| ())
-    }
-    /// The rows in order, until `emit` does not take one (false). Then: how many it took.
-    fn scan(
-        &self,
-        db: &Connection,
-        mut emit: impl FnMut(Row) -> Result<bool>,
-    ) -> Result<Option<i64>> {
-        db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
-            .map_err(err)?;
-        let Self {
-            table,
-            predicate,
-            params,
-            order,
-            take,
-        } = self;
-        if *take < 0 {
-            return Err(err("invalid stray page size"));
+        let relation = self.relation(db)?;
+        let mut stmt = db.prepare_cached(&self.sql(&relation, "")).map_err(err)?;
+        let mut rest = Rest::default();
+        while !rest.all {
+            self.page(&mut stmt, &mut rest, |r| emit(whole_row(r).map_err(err)?))?;
         }
-        let relation = Relation::load(db, table)?;
-        let prefix = format!("{}||char(0)||", literal(table));
-        let sql = format!(
-            "SELECT {prefix}id,{} FROM {} WHERE ({predicate}) ORDER BY {order}, id LIMIT ? OFFSET ?",
-            relation.payload(),
-            relation.table
-        );
-        let mut stmt = db.prepare_cached(&sql).map_err(err)?;
-        let mut offset = 0;
-        loop {
-            let page = (take - offset).min(PAGE_LIMIT);
-            let bounds = [Value::Integer(page), Value::Integer(offset)];
-            let bindings = params.iter().map(|p| &p.0).chain(&bounds);
-            let mut count = 0;
-            for row in stmt
-                .query_map(params_from_iter(bindings), |r| {
-                    Ok(Row {
-                        id: r.get(0)?,
-                        value: r.get(1)?,
-                        blob: None,
-                    })
-                })
-                .map_err(err)?
-            {
-                if !emit(row.map_err(err)?)? {
-                    return Ok(Some(offset + count));
-                }
-                count += 1;
-            }
-            offset += count;
-            if count < page || offset == *take {
-                break;
-            }
-        }
-        Ok(None)
-    }
-    /// The next batches of the answer, and in `rest` what comes after them. The first part runs the query as it is; if
-    /// there is more, the ids of the remaining rows are listed once, and later parts read them by id. Running the query
-    /// again for every part would read, and often sort, all rows each time.
-    fn part(&self, db: &Connection, rest: &mut Option<Rest>) -> Result<Vec<Vec<Row>>> {
-        let mut batches = Batches::default();
-        let Some(later) = rest else {
-            let sent = self.scan(db, |row| Ok(batches.add(row).is_none()))?;
-            *rest = sent.map(|listed| Rest {
-                ids: Default::default(),
-                listed,
-                all: false,
-            });
-            return Ok(batches.finish());
-        };
-        let relation = Relation::load(db, &self.table)?;
-        let mut by_id = db
-            .prepare_cached(&format!(
-                "SELECT {}||char(0)||id,{} FROM {} WHERE id=?",
-                literal(&self.table),
-                relation.payload(),
-                relation.table
-            ))
-            .map_err(err)?;
-        loop {
-            let Some(id) = later.ids.pop_front() else {
-                if later.all {
-                    break;
-                }
-                self.list(db, &relation, later)?;
-                continue;
-            };
-            let row = by_id
-                .query_row([&id], |r| {
-                    Ok(Row {
-                        id: r.get(0)?,
-                        value: r.get(1)?,
-                        blob: None,
-                    })
-                })
-                .map_err(err)?;
-            if batches.add(row).is_some() {
-                later.ids.push_front(id);
-                return Ok(batches.finish());
-            }
-        }
-        *rest = None;
-        Ok(batches.finish())
-    }
-    /// The ids of the rows after those `rest` had, in the query's order.
-    fn list(&self, db: &Connection, relation: &Relation, rest: &mut Rest) -> Result<()> {
-        // What one answer keeps in memory of a very long rest.
-        const IDS: i64 = 64 * 1024;
-        let count = (self.take - rest.listed).min(IDS);
-        let sql = format!(
-            "SELECT id FROM {} WHERE ({}) ORDER BY {}, id LIMIT ? OFFSET ?",
-            relation.table, self.predicate, self.order
-        );
-        let bounds = [Value::Integer(count), Value::Integer(rest.listed)];
-        let bindings = self.params.iter().map(|p| &p.0).chain(&bounds);
-        rest.ids = db
-            .prepare_cached(&sql)
-            .map_err(err)?
-            .query_map(params_from_iter(bindings), |r| r.get(0))
-            .map_err(err)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(err)?;
-        let found = rest.ids.len() as i64;
-        rest.listed += found;
-        rest.all = found < count || rest.listed == self.take;
         Ok(())
     }
+    fn relation(&self, db: &Connection) -> Result<Relation> {
+        db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
+            .map_err(err)?;
+        if self.take < 0 {
+            return Err(err("invalid stray page size"));
+        }
+        Relation::load(db, &self.table)
+    }
+    fn sql(&self, relation: &Relation, more: &str) -> String {
+        format!(
+            "SELECT {}||char(0)||id,{}{more} FROM {} WHERE ({}) ORDER BY {}, id LIMIT ? OFFSET ?",
+            literal(&self.table),
+            relation.payload(),
+            relation.table,
+            self.predicate,
+            self.order
+        )
+    }
+    /// Run the statement for the page after those `rest` had.
+    fn page(
+        &self,
+        stmt: &mut rusqlite::Statement,
+        rest: &mut Rest,
+        mut emit: impl FnMut(&rusqlite::Row) -> Result<()>,
+    ) -> Result<()> {
+        let page = (self.take - rest.offset).min(PAGE_LIMIT);
+        let bounds = [Value::Integer(page), Value::Integer(rest.offset)];
+        let bindings = self.params.iter().map(|p| &p.0).chain(&bounds);
+        let mut rows = stmt.query(params_from_iter(bindings)).map_err(err)?;
+        let mut count = 0;
+        while let Some(row) = rows.next().map_err(err)? {
+            emit(row)?;
+            count += 1;
+        }
+        rest.offset += count;
+        rest.all = count < page || rest.offset == self.take;
+        Ok(())
+    }
+    /// The next batches of the answer; `rest` becomes None with the last. A page's statement runs once and to its end:
+    /// what is more than this part takes is kept as ids, and later parts read those rows by id. Run again for each
+    /// part, it would read, and often sort, all rows each time; and a second statement for the ids could order them
+    /// differently (`ORDER BY 2`, `random()`).
+    fn part(&self, db: &Connection, rest: &mut Option<Rest>) -> Result<Vec<Vec<Row>>> {
+        let mut batches = Batches::default();
+        let mut left = rest.take().unwrap_or_default();
+        let relation = self.relation(db)?;
+        loop {
+            if !left.ids.is_empty() {
+                let mut by_id = db
+                    .prepare_cached(&format!(
+                        "SELECT {}||char(0)||id,{} FROM {} WHERE id=?",
+                        literal(&self.table),
+                        relation.payload(),
+                        relation.table
+                    ))
+                    .map_err(err)?;
+                while let Some(id) = left.ids.front() {
+                    let row = by_id.query_row([id], whole_row).map_err(err)?;
+                    if !batches.add(row) {
+                        *rest = Some(left);
+                        return Ok(batches.finish());
+                    }
+                    left.ids.pop_front();
+                }
+            }
+            if left.all {
+                return Ok(batches.finish());
+            }
+            let mut ids = std::mem::take(&mut left.ids);
+            let mut stmt = db
+                .prepare_cached(&self.sql(&relation, ",id"))
+                .map_err(err)?;
+            self.page(&mut stmt, &mut left, |r| {
+                if !ids.is_empty() || !batches.add(whole_row(r).map_err(err)?) {
+                    ids.push_back(r.get(2).map_err(err)?);
+                }
+                Ok(())
+            })?;
+            left.ids = ids;
+        }
+    }
+}
+
+fn whole_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
+    Ok(Row {
+        id: r.get(0)?,
+        value: r.get(1)?,
+        blob: None,
+    })
 }
 
 /// Rows in batches of about 900 KB, as many as one part has.
@@ -335,8 +306,8 @@ struct Batches {
     size: usize,
 }
 impl Batches {
-    /// The row back if this part is full.
-    fn add(&mut self, row: Row) -> Option<Row> {
+    /// False if this part is full and does not take the row.
+    fn add(&mut self, row: Row) -> bool {
         const BATCH: usize = 900 * 1024;
         const BATCHES: usize = 4;
         let bytes = row.id.len() + row.value.len() + 32;
@@ -345,11 +316,11 @@ impl Batches {
             self.size = 0;
         }
         if self.done.len() == BATCHES {
-            return Some(row);
+            return false;
         }
         self.size += bytes;
         self.batch.push(row);
-        None
+        true
     }
     fn finish(mut self) -> Vec<Vec<Row>> {
         if !self.batch.is_empty() {
@@ -783,6 +754,122 @@ mod answer_tests {
                 "{order}: {} rows",
                 whole.len()
             );
+        }
+    }
+
+    // The rows of `query` as one statement gives them, and as the parts of an answer do.
+    async fn both(readers: &Arc<Readers>, query: &Query) -> (Vec<Row>, Vec<Row>, usize) {
+        let mut whole = Vec::new();
+        let mut take_all = |row| {
+            whole.push(row);
+            Ok(())
+        };
+        readers
+            .snapshot(|db| query.visit(db, &mut take_all))
+            .unwrap();
+        let (mut parts, mut batches) = (Vec::new(), 0);
+        let send = |rows: Vec<Row>| {
+            parts.extend(rows);
+            batches += 1;
+            std::future::ready(Ok(()))
+        };
+        readers.answer(query.clone(), Ok, send).await.unwrap();
+        (whole, parts, batches)
+    }
+
+    #[tokio::test]
+    async fn an_order_means_the_same_in_every_part() {
+        let schemas = [
+            ("id TEXT PRIMARY KEY, value TEXT NOT NULL", "text"),
+            ("id TEXT COLLATE NOCASE PRIMARY KEY, value TEXT", "nocase"),
+            ("id INTEGER PRIMARY KEY, value TEXT", "integer"),
+            ("id PRIMARY KEY, value TEXT, kind TEXT", "untyped"),
+        ];
+        for (columns, name) in schemas {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("stray.db");
+            let db = Connection::open(&path).unwrap();
+            let create = format!("PRAGMA journal_mode=WAL; CREATE TABLE mail({columns})");
+            db.execute_batch(&create).unwrap();
+            for i in 0..14 {
+                // 1 to 14 as text and as numbers sort differently, a to n in both cases too; so do the values.
+                let id = match name {
+                    "integer" => Value::Integer(i + 1),
+                    "untyped" if i % 2 == 0 => Value::Integer(i + 1),
+                    "untyped" => Value::Text((i + 1).to_string()),
+                    _ if i % 2 == 0 => Value::Text(char::from(b'a' + i as u8).into()),
+                    _ => Value::Text(char::from(b'A' + i as u8).into()),
+                };
+                let value = format!("{}{}", i * 5 % 14, "x".repeat(500_000));
+                db.execute("INSERT INTO mail(id,value) VALUES(?,?)", (id, value))
+                    .unwrap();
+            }
+            let readers = Arc::new(Readers::new(path, 2));
+            for order in [
+                "1",
+                "1 DESC",
+                "2",
+                "2 DESC, 1",
+                "1 COLLATE NOCASE DESC",
+                "id COLLATE BINARY",
+                "\"value\"",
+                "mail.value DESC",
+                "lower(id), value",
+                "'mail'||char(0)||id DESC",
+                "(SELECT count(*) FROM mail m WHERE m.value<mail.value)",
+                "CASE WHEN id > 'f' THEN 1 ELSE 2 END, 2",
+            ] {
+                for take in [1000, 11] {
+                    let query = Query {
+                        table: "mail".into(),
+                        predicate: "1".into(),
+                        params: vec![],
+                        order: order.into(),
+                        take,
+                    };
+                    let (whole, parts, batches) = both(&readers, &query).await;
+                    let ids = |rows: &[Row]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+                    assert_eq!(ids(&whole), ids(&parts), "{name} by {order}, {take}");
+                    assert!(whole == parts, "{name} by {order}, {take}");
+                    assert!(whole.len() as i64 == take.min(14) && batches > 8);
+                }
+            }
+            // No two runs of this one agree: still every row once, and as many as asked for.
+            for take in [1000, 11] {
+                let query = Query {
+                    table: "mail".into(),
+                    predicate: "1".into(),
+                    params: vec![],
+                    order: "random()".into(),
+                    take,
+                };
+                let (_, parts, _) = both(&readers, &query).await;
+                let ids: std::collections::BTreeSet<_> = parts.iter().map(|r| &r.id).collect();
+                assert_eq!((ids.len(), parts.len() as i64), (parts.len(), take.min(14)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn parts_go_on_over_the_pages_of_a_statement() {
+        let (_dir, db, readers, mut query) = store(2, 0);
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<9000)
+            INSERT INTO mail SELECT printf('%05d',i),printf('%05d',i*7919%9001)||hex(zeroblob(750)) FROM n",
+        )
+        .unwrap();
+        let readers = Arc::new(readers);
+        for (order, take) in [
+            ("id", 100_000),
+            ("2 DESC", 100_000),
+            ("2", 4096),
+            ("2", 8500),
+        ] {
+            query.order = order.into();
+            query.take = take;
+            let (whole, parts, batches) = both(&readers, &query).await;
+            assert!(whole.len() as i64 == take.min(9000) && batches > 5);
+            assert!(whole == parts, "{order}, {take}");
         }
     }
 }
