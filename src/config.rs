@@ -112,6 +112,11 @@ pub struct NodeConfig {
     pub listen: SocketAddr,
     pub data_dir: PathBuf,
     pub key: PathBuf,
+    /// How many queries over stray rows work on this node's databases at once: its own and those it answers for
+    /// other members are counted apart, each up to this number. More wait, without a thread. Not set: twice the
+    /// cores the process may use (a CPU quota counts), at least 8. At most 256. Writes and Raft have no part in it.
+    #[serde(default)]
+    pub queries: Option<std::num::NonZeroU8>,
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -941,4 +946,17 @@ fn the_applications_tables_and_the_operators_node_make_one_config() {
     assert!(e.contains("not one of its tables"), "{e}");
     // Nothing of a node in the application's part.
     assert!(Config::from_parts(&format!("{app}\n[cluster]\nvoters = 3"), &node).is_err());
+}
+
+#[test]
+fn the_number_of_queries_at_once_is_a_setting() {
+    let text = include_str!("../murmur.example.toml");
+    let queries = |line: &str| {
+        let text = text.replace("# queries = 8 ", &format!("{line} "));
+        Config::from_toml(&text).map(|c| c.node.queries.map(|n| n.get()))
+    };
+    assert_eq!(queries("# queries = 8").unwrap(), None);
+    assert_eq!(queries("queries = 3").unwrap(), Some(3));
+    assert!(queries("queries = 0").is_err());
+    assert!(queries("queries = 1000").is_err());
 }

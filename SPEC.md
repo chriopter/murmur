@@ -72,6 +72,7 @@ Stay on their node. Never copied, never read by other nodes.
 ## Transport
 
 - On Linux, outgoing and accepted mesh sockets request BBR before the TLS handshake. An unprivileged hub can select it when the kernel provides `bbr` (`net.ipv4.tcp_available_congestion_control`) and permits it (`net.ipv4.tcp_allowed_congestion_control`). The system default may remain CUBIC. If selection fails the socket keeps its default and the process logs once. Other platforms keep their default.
+- **Queries at once:** the database work of `query_stray` runs under two limits, one for what a node asks for itself and one for what it answers (`[node] queries` each; by default twice the cores the process may use, at least 8). More wait in order, without a thread, a lock or a database. A slot is held for work on a database only, never while another member is waited for, so nodes cannot wait for each other's slots. Writes, Raft and repair take none.
 - Mesh peers use separate, lazily opened TLS/TCP connections for Raft and membership control versus application data, queries, file and snapshot transfers.
 
 - One port per node: mutual TLS with the node's own key, no certificate authority (Trust).

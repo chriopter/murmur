@@ -6,6 +6,8 @@ zone     = "eu"                     # where it stands; parity spreads over zones
 listen   = "0.0.0.0:7400"           # the one sync port, mutual TLS
 data_dir = "/var/lib/murmur"        # app.db, stray.db, local.db, Raft log
 key      = "node.key"               # own key (murmur node-key new), never copied
+# queries = 8                       # queries over stray rows working at once, own and answered ones apart;
+#                                   # default: twice the cores (a CPU quota counts), at least 8
 
 [cluster]
 mesh   = "example"                  # the mesh's name; join authorizations name it

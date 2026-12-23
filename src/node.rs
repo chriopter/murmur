@@ -226,6 +226,13 @@ struct Inner {
     target: Arc<Mutex<Target>>,
     repair_reader: Mutex<Target>,
     query_readers: Arc<crate::query::Readers>,
+    // Database work of this node's queries, and of those it answers (itself included).
+    asking: crate::limit::Limit,
+    answering: crate::limit::Limit,
+    // In front of `target`: whoever is not next waits for it without a thread.
+    target_line: crate::limit::Limit,
+    // The DDL of a query's workspace, by stray table.
+    workspaces: BTreeMap<String, String>,
     relations: Arc<BTreeMap<String, crate::relation::Relation>>,
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     checkpoints: Mutex<Vec<crate::checkpoint::Checkpoint>>,
@@ -618,6 +625,11 @@ impl Node {
         .map_err(err)?;
         target.draining = handing_over || roster.is_retired(peer.id);
         let relations = target.tables.clone();
+        let workspaces = target.workspaces()?;
+        let queries = cfg
+            .node
+            .queries
+            .map_or_else(crate::limit::default_queries, |n| n.get().into());
         let target = Arc::new(Mutex::new(target));
         let (writes, mut queued) = tokio::sync::mpsc::channel::<Write>(256);
         let (parity_writes, mut replicas) = tokio::sync::mpsc::channel::<ParityWrite>(32);
@@ -717,7 +729,12 @@ impl Node {
             relations,
             query_readers: Arc::new(crate::query::Readers::new(
                 cfg.node.data_dir.join("stray.db"),
+                queries,
             )),
+            asking: crate::limit::Limit::new(queries),
+            answering: crate::limit::Limit::new(queries),
+            target_line: crate::limit::Limit::new(2),
+            workspaces,
             cfg,
             peer,
             bootstrap,
@@ -850,9 +867,8 @@ impl Node {
         f: impl FnOnce(&mut Target) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let target = self.0.target.clone();
-        tokio::task::spawn_blocking(move || f(&mut target.lock().unwrap()))
-            .await
-            .map_err(err)?
+        let line = &self.0.target_line;
+        line.run(move || f(&mut target.lock().unwrap())).await
     }
 
     /// Receive committed row arrivals and removals on this node. On
@@ -2956,11 +2972,10 @@ impl Node {
     }
     async fn deleted_ids(&self, ids: Vec<String>) -> Result<Vec<String>> {
         let readers = self.0.query_readers.clone();
-        tokio::task::spawn_blocking(move || {
-            readers.snapshot(|db| crate::query::deleted_ids(db, &ids))
-        })
-        .await
-        .map_err(err)?
+        self.0
+            .answering
+            .run(move || readers.snapshot(|db| crate::query::deleted_ids(db, &ids)))
+            .await
     }
 
     async fn visit_peer<F>(
@@ -2976,10 +2991,11 @@ impl Node {
             let readers = self.0.query_readers.clone();
             let query = query.clone();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<Row>>>(4);
+            let mut slot = self.0.answering.slot().await;
             tokio::task::spawn_blocking(move || {
-                if let Err(e) = readers.snapshot(|db| {
-                    query.pages(db, |batch| tx.blocking_send(Ok(batch)).map_err(err))
-                }) {
+                let read = readers.snapshot(|db| query.pages(db, |b| slot.send(&tx, Ok(b))));
+                drop(slot);
+                if let Err(e) = read {
                     let _ = tx.blocking_send(Err(e));
                 }
             });
@@ -3079,7 +3095,7 @@ impl Node {
         if peers == [self.id()] {
             let query = query(limit);
             let readers = self.0.query_readers.clone();
-            let rows = tokio::task::spawn_blocking(move || {
+            let read = move || {
                 readers.snapshot(|db| {
                     let mut rows = Vec::new();
                     query.visit(db, |row| {
@@ -3088,9 +3104,8 @@ impl Node {
                     })?;
                     Ok(rows)
                 })
-            })
-            .await
-            .map_err(err)??;
+            };
+            let rows = self.0.asking.run(read).await?;
             return Ok(StrayQueryResult { rows, complete });
         }
         if hint_nodes.is_empty()
@@ -3118,46 +3133,18 @@ impl Node {
         }
         let mut take = limit;
         'scan: loop {
-            let tbl = table.to_owned();
-            let (db, relation) = self
-                .with_target(move |t| {
-                    let db = Connection::open_in_memory().map_err(err)?;
-                    db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY); BEGIN")
-                        .map_err(err)?;
-                    let relation = t.query_workspace(&db, &tbl)?;
-                    Ok((db, relation))
-                })
-                .await?;
             let (pages, mut incoming) = tokio::sync::mpsc::channel::<Vec<Row>>(4);
-            let worker = tokio::task::spawn_blocking(move || -> Result<_> {
-                while let Some(batch) = incoming.blocking_recv() {
-                    for hit in batch {
-                        let fresh = db
-                            .execute("INSERT OR IGNORE INTO records VALUES(?)", [&hit.id])
-                            .map_err(err)?
-                            != 0;
-                        let id = hit
-                            .id
-                            .split_once('\0')
-                            .ok_or_else(|| err("invalid qualified id"))?
-                            .1;
-                        if fresh {
-                            relation.insert(&db, id, &hit.value, false)?;
-                        }
-                    }
-                }
-                Ok((db, relation))
-            });
             let request = &query(take);
-            let pages_tx = &pages;
             let mut fetches = Vec::with_capacity(peers.len());
             for &peer in &peers {
+                let pages = pages.clone();
                 fetches.push(async move {
+                    let pages = &pages;
                     let mut live_rows = 0;
                     let result = self
                         .visit_peer(peer, request, |hits| {
                             live_rows += hits.len();
-                            async move { pages_tx.send(hits).await.map_err(err) }
+                            async move { pages.send(hits).await.map_err(err) }
                         })
                         .await;
                     (peer, result.map(|_| live_rows))
@@ -3165,12 +3152,36 @@ impl Node {
             }
             let mut full = false;
             let mut failed = Vec::new();
+            drop(pages);
             let replies = futures_util::stream::iter(fetches)
                 .buffer_unordered(POINT_PROBES)
-                .collect::<Vec<_>>()
-                .await;
-            drop(pages);
-            let (db, relation) = worker.await.map_err(err)??;
+                .collect::<Vec<_>>();
+            // Only rows that are here take a slot and a thread: waiting for a member takes neither, and an answer
+            // without rows needs no workspace.
+            let gather = async move {
+                let mut workspace: Option<crate::query::Workspace> = None;
+                let mut batches = Vec::new();
+                while incoming.recv_many(&mut batches, 4).await > 0 {
+                    let rows = std::mem::take(&mut batches).into_iter().flatten();
+                    let table = table.to_owned();
+                    let create = self.0.workspaces.get(&table).cloned();
+                    let add = move || {
+                        let w = match workspace {
+                            Some(w) => w,
+                            None => {
+                                let create = create.ok_or_else(|| err("unknown stray table"))?;
+                                crate::query::Workspace::open(&table, &create)?
+                            }
+                        };
+                        w.add(rows)?;
+                        Ok(w)
+                    };
+                    workspace = Some(self.0.asking.run(add).await?);
+                }
+                Ok::<_, std::io::Error>(workspace)
+            };
+            let (replies, workspace) = tokio::join!(replies, gather);
+            let workspace = workspace?;
             for (peer, result) in replies {
                 match result {
                     Ok(n) => full |= n as i64 == take,
@@ -3192,23 +3203,25 @@ impl Node {
                     complete,
                 });
             }
+            let Some(workspace) = workspace else {
+                return Ok(StrayQueryResult {
+                    rows: Vec::new(),
+                    complete,
+                });
+            };
             // Check only candidate IDs. Independent clocks (and retried immutable puts)
             // make a wall-clock cutoff unsafe for a stale copy from another holder.
-            let (db, invalid) = if peers.len() <= 1 {
-                (db, Vec::new())
+            let (workspace, invalid) = if peers.len() <= 1 {
+                (workspace, Vec::new())
             } else {
-                let (db, keys) = tokio::task::spawn_blocking(move || -> Result<_> {
-                    let keys = db
-                        .prepare("SELECT id FROM records")
-                        .map_err(err)?
-                        .query_map([], |r| r.get::<_, String>(0))
-                        .map_err(err)?
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                        .map_err(err)?;
-                    Ok((db, keys))
-                })
-                .await
-                .map_err(err)??;
+                let (workspace, keys) = self
+                    .0
+                    .asking
+                    .run(move || {
+                        let keys = workspace.ids()?;
+                        Ok((workspace, keys))
+                    })
+                    .await?;
                 let mut invalid = Vec::new();
                 for &peer in &peers {
                     for ids in keys.chunks(crate::query::PAGE_LIMIT as usize) {
@@ -3232,24 +3245,18 @@ impl Node {
                         invalid.extend(deleted);
                     }
                 }
-                (db, invalid)
+                (workspace, invalid)
             };
             let final_query = query(limit);
-            let rows = tokio::task::spawn_blocking(move || {
+            let answer = move || {
                 let mut rows = Vec::new();
-                for key in invalid {
-                    if let Some((_, id)) = key.split_once('\0') {
-                        relation.remove(&db, id, false)?;
-                    }
-                }
-                final_query.visit(&db, |row| {
+                workspace.answer(invalid, &final_query, |row| {
                     rows.push(unqualify_row(row)?);
                     Ok(())
                 })?;
-                Ok::<_, std::io::Error>(rows)
-            })
-            .await
-            .map_err(err)??;
+                Ok(rows)
+            };
+            let rows = self.0.asking.run(answer).await?;
             if rows.len() as i64 == limit || !full {
                 return Ok(StrayQueryResult { rows, complete });
             }
@@ -11869,4 +11876,130 @@ async fn members_removed_one_after_the_other_leave_their_rows_to_different_heirs
     for node in nodes.iter().chain([&leader]) {
         let _ = node.stop().await;
     }
+}
+
+#[cfg(test)]
+async fn limited_cluster(queries: u8) -> (tempfile::TempDir, Node, Vec<Node>) {
+    let mut cfg = test_config("[tables.mail]\ntype = \"stray\"\nparity.nodes = 1");
+    cfg.node.queries = std::num::NonZeroU8::new(queries);
+    let (dir, leader, others) = wan_cluster_of(&["two", "three"], cfg).await;
+    for n in [&leader, &others[0], &others[1]] {
+        let name = &n.0.peer.name;
+        for i in 0..5 {
+            n.put_stray("mail", test_row(&format!("{name}-{i}")), &[name])
+                .await
+                .unwrap();
+        }
+    }
+    // A node that has just joined does not know every member as reachable yet, and says so.
+    timeout(Duration::from_secs(15), async {
+        for n in [&leader, &others[0], &others[1]] {
+            while !matches!(n.query_stray("mail", "", &[], "id", 100, &[]).await, Ok(page) if page.complete)
+            {
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    (dir, leader, others)
+}
+
+// Three nodes on one runtime with 24 blocking threads, and far more queries at once. A query that kept a thread
+// while it waits for the others would leave none for their answers: nobody would get on, and no write either.
+#[test]
+fn many_queries_at_once_do_not_take_the_threads_that_answer_them() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(24)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_dir, leader, others) = limited_cluster(4).await;
+        let mut queries = tokio::task::JoinSet::new();
+        for i in 0..600 {
+            let node = [&leader, &others[0], &others[1]][i % 3].clone();
+            queries.spawn(async move { node.query_stray("mail", "", &[], "id", 100, &[]).await });
+        }
+        let write = async {
+            leader
+                .execute_synced("CREATE TABLE meanwhile(id INTEGER)", &[])
+                .await
+                .unwrap();
+            let row = test_row("meanwhile");
+            leader.put_stray("mail", row, &[]).await.unwrap();
+        };
+        timeout(Duration::from_secs(20), write)
+            .await
+            .expect("a write waits for the queries");
+        timeout(Duration::from_secs(60), async {
+            while let Some(answer) = queries.join_next().await {
+                let answer = answer.unwrap().unwrap();
+                assert!(answer.complete, "{} rows", answer.rows.len());
+                // The row written meanwhile may be among them.
+                assert!((15..=16).contains(&answer.rows.len()), "{answer:?}");
+            }
+        })
+        .await
+        .expect("the queries wait for each other");
+        for n in [&leader, &others[0], &others[1]] {
+            assert_eq!((n.0.asking.free(), n.0.answering.free()), (4, 4));
+        }
+    });
+    // Queries stuck for good would hold up the runtime's end too.
+    runtime.shutdown_background();
+}
+
+// One slot each, and answers of more pages than fit on the way: whoever waits for the other side holds none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_answers_pass_through_a_single_slot() {
+    let (_dir, leader, others) = limited_cluster(1).await;
+    let nodes = [&leader, &others[0], &others[1]];
+    for n in nodes {
+        for i in 0..8 {
+            let mut row = test_row(&format!("long-{}-{i}", n.0.peer.name));
+            row.value = "x".repeat(950 * 1024);
+            n.put_stray("mail", row, &[&n.0.peer.name]).await.unwrap();
+        }
+    }
+    let answers = (0..6).map(|i| nodes[i % 3].query_stray("mail", "", &[], "id", 100, &[]));
+    for answer in timeout(Duration::from_secs(60), join_all(answers))
+        .await
+        .expect("the nodes wait for each other")
+    {
+        let answer = answer.unwrap();
+        assert_eq!((answer.complete, answer.rows.len()), (true, 39));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_go_on_while_queries_have_every_slot() {
+    let (_dir, leader, others) = limited_cluster(2).await;
+    let mut held = Vec::new();
+    for n in [&leader, &others[0], &others[1]] {
+        for limit in [&n.0.asking, &n.0.answering] {
+            held.push(limit.slot().await);
+            held.push(limit.slot().await);
+        }
+    }
+    let query = || leader.query_stray("mail", "", &[], "id", 100, &[]);
+    assert!(timeout(Duration::from_millis(300), query()).await.is_err());
+    timeout(Duration::from_secs(10), async {
+        for n in [&leader, &others[0], &others[1]] {
+            let id = format!("while-{}", n.0.peer.name);
+            n.put_stray("mail", test_row(&id), &[]).await.unwrap();
+            n.execute_synced(&format!("CREATE TABLE \"{id}\"(id INTEGER)"), &[])
+                .await
+                .unwrap();
+            n.read_barrier().await.unwrap();
+        }
+    })
+    .await
+    .expect("a write waits for a query's slot");
+    // The queries given up have left the queue.
+    held.clear();
+    let page = timeout(Duration::from_secs(10), query()).await.unwrap();
+    assert_eq!(page.unwrap().rows.len(), 18);
+    assert_eq!((leader.0.asking.free(), leader.0.answering.free()), (2, 2));
 }

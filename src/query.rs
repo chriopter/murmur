@@ -7,14 +7,17 @@ use std::{path::PathBuf, sync::Mutex};
 /// Reuse idle connections without letting a slow query stream hold up other readers.
 pub(crate) struct Readers {
     path: PathBuf,
+    keep: usize,
     idle: Mutex<Vec<Connection>>,
     points: thread_local::ThreadLocal<Connection>,
 }
 
 impl Readers {
-    pub fn new(path: PathBuf) -> Self {
+    /// `keep`: how many idle connections stay open.
+    pub fn new(path: PathBuf, keep: usize) -> Self {
         Self {
             path,
+            keep,
             idle: Mutex::default(),
             points: Default::default(),
         }
@@ -44,7 +47,7 @@ impl Readers {
             read(&tx)
         };
         let mut idle = self.idle.lock().unwrap();
-        if idle.len() < 4 {
+        if idle.len() < self.keep {
             idle.push(db);
         }
         result
@@ -131,6 +134,65 @@ impl Query {
             send(batch)?;
         }
         Ok(())
+    }
+}
+
+/// Where a query over several members puts their rows together.
+pub(crate) struct Workspace {
+    db: Connection,
+    relation: Relation,
+}
+impl Workspace {
+    /// `create` is the table's entry of `Target::workspaces`.
+    pub fn open(table: &str, create: &str) -> Result<Self> {
+        let db = Connection::open_in_memory().map_err(err)?;
+        db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY); BEGIN")
+            .map_err(err)?;
+        db.execute_batch(create).map_err(err)?;
+        let relation = Relation::load(&db, table)?;
+        Ok(Self { db, relation })
+    }
+    /// Take in members' rows, each once.
+    pub fn add(&self, rows: impl IntoIterator<Item = Row>) -> Result<()> {
+        for hit in rows {
+            let fresh = self
+                .db
+                .execute("INSERT OR IGNORE INTO records VALUES(?)", [&hit.id])
+                .map_err(err)?
+                != 0;
+            let id = hit
+                .id
+                .split_once('\0')
+                .ok_or_else(|| err("invalid qualified id"))?
+                .1;
+            if fresh {
+                self.relation.insert(&self.db, id, &hit.value, false)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn ids(&self) -> Result<Vec<String>> {
+        self.db
+            .prepare("SELECT id FROM records")
+            .map_err(err)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)
+    }
+    /// The query's rows, without those a member says are deleted.
+    pub fn answer(
+        &self,
+        deleted: Vec<String>,
+        query: &Query,
+        emit: impl FnMut(Row) -> Result<()>,
+    ) -> Result<()> {
+        for key in deleted {
+            if let Some((_, id)) = key.split_once('\0') {
+                self.relation.remove(&self.db, id, false)?;
+            }
+        }
+        query.visit(&self.db, emit)
     }
 }
 

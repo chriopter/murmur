@@ -418,16 +418,19 @@ impl Mesh for Node {
             crate::codec::from_slice(&req.get_ref().data).map_err(invalid)?;
         let readers = self.0.query_readers.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut slot = self.0.answering.slot().await;
         tokio::task::spawn_blocking(move || {
-            if let Err(e) = readers.snapshot(|db| {
+            let read = readers.snapshot(|db| {
                 query.pages(db, |batch| {
                     let packet = Packet {
                         method: String::new(),
                         data: crate::codec::to_vec(&batch)?,
                     };
-                    tx.blocking_send(Ok(packet)).map_err(err)
+                    slot.send(&tx, Ok(packet))
                 })
-            }) {
+            });
+            drop(slot);
+            if let Err(e) = read {
                 let _ = tx.blocking_send(Err(io_to_status(e)));
             }
         });
@@ -1050,7 +1053,10 @@ impl Node {
             }
             "lookup" => {
                 let id: String = arg!();
-                reply!(self.with_target(move |t| t.lookup(&id)).await?)
+                // One of maybe many readers: it does not stand in line with this node's own work on the store.
+                let target = self.0.target.clone();
+                let read = move || target.lock().unwrap().lookup(&id);
+                reply!(self.0.answering.run(read).await?)
             }
             _ => Err(err("unknown method")),
         }

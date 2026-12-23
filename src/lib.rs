@@ -4,6 +4,7 @@ mod checkpoint;
 mod codec;
 mod config;
 mod events;
+mod limit;
 mod relation;
 pub use events::{RowEvent, RowEventKind, RowEvents};
 mod marks;

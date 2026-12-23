@@ -110,6 +110,7 @@ zone     = "eu"                     # where it stands; parity spreads over zones
 listen   = "0.0.0.0:7400"           # the one sync port, mutual TLS
 data_dir = "/var/lib/murmur"        # app.db, stray.db, local.db, Raft log
 key      = "node.key"               # own key (murmur node-key new), never copied
+# queries = 8                       # stray queries working at once, own and answered ones apart; default: twice the cores, at least 8
 
 [cluster]
 mesh   = "example"                  # the mesh's name; join authorizations name it
@@ -504,6 +505,7 @@ Local tables (`local.db`), each node's private key, the operator key and the con
 <summary><b>Limits</b></summary>
 
 - **Size:** built for up to about 100 nodes; every node keeps a link to every other node.
+- **Queries at once:** a node works on `[node] queries` stray queries of its own and as many for other members at a time (default: twice its cores, at least 8); more wait their turn. Under a CPU quota on a machine with many cores, whole cores (a cpuset) are still the better choice.
 - **Synced writes:** all pass through one leader; keep synced tables for rare, small writes.
 - **Stray rows are never changed:** a row that changes belongs in a synced table.
 - **Power loss:** SQLite runs in WAL mode with `synchronous=NORMAL`; a crashed process loses nothing, but a power cut can drop a node's last commits. Synced data survives as long as a majority of voters kept it.

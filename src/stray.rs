@@ -413,15 +413,16 @@ impl Target {
             events: self.events.clone(),
         })
     }
-    pub fn query_workspace(&self, db: &Connection, table: &str) -> Result<Relation> {
-        let columns = Relation::column_definitions(&self.db, table)?;
-        let relation = self
-            .tables
-            .get(table)
-            .ok_or_else(|| err("unknown stray table"))?;
-        db.execute_batch(&format!("CREATE TABLE {}({columns});", relation.table))
-            .map_err(err)?;
-        Relation::load(db, table)
+    /// How a query's workspace creates each stray table (`query::Workspace`).
+    pub fn workspaces(&self) -> Result<BTreeMap<String, String>> {
+        self.tables
+            .iter()
+            .map(|(name, relation)| {
+                let columns = Relation::column_definitions(&self.db, name)?;
+                let sql = format!("CREATE TABLE {}({columns});", relation.table);
+                Ok((name.clone(), sql))
+            })
+            .collect()
     }
     fn aliases(&self, slot: i64) -> Result<Vec<String>> {
         self.db
