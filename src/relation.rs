@@ -30,6 +30,8 @@ pub(crate) struct Relation {
     pub names: Vec<String>,
     pub compact: bool,
     pub compact_inserts: bool,
+    /// Deleted rows are taken out of this table together, so long after the first (`Config::collect_deletes`).
+    pub collected: Option<std::time::Duration>,
     point_sql: String,
     value_sql: String,
     tomb_value_sql: String,
@@ -54,6 +56,7 @@ impl Relation {
         let mut relation = Self {
             compact: false,
             compact_inserts: false,
+            collected: None,
             point_sql: String::new(),
             value_sql: String::new(),
             tomb_value_sql: String::new(),
@@ -93,6 +96,7 @@ impl Relation {
         db: &Connection,
         table: &str,
         no_parity: bool,
+        collected: Option<std::time::Duration>,
     ) -> Result<()> {
         // Keep user-visible columns and INSERT ... VALUES arity intact. A rowid
         // table with a text key can carry its write timestamp in the SQLite rowid.
@@ -131,7 +135,20 @@ impl Relation {
         // A committed deletion removes the application row in the same
         // transaction. Binary text keys have exactly the API's ID semantics.
         // Other affinities/collations also need to match the original wire ID.
-        self.point_sql = if binary_text {
+        if collected.is_some() && !binary_text {
+            return Err(err(format!(
+                "deletes of {table} cannot be collected: its id is not plain TEXT"
+            )));
+        }
+        self.collected = collected;
+        self.point_sql = if collected.is_some() {
+            format!(
+                "SELECT {} FROM {} WHERE id=?1 AND {}",
+                self.payload(),
+                self.table,
+                self.live(table)
+            )
+        } else if binary_text {
             self.value_sql.clone()
         } else {
             format!(
@@ -152,6 +169,51 @@ impl Relation {
                 },
             );
             self.new_sql = self.insert_statement(&self.table, &self.fields, New(0));
+        }
+        Ok(())
+    }
+    /// SQL: no delete holds for this row of the table; it does not only wait to be taken out (`collected`).
+    pub fn live(&self, table: &str) -> String {
+        format!(
+            "NOT EXISTS(SELECT 1 FROM records WHERE records.id={}||char(0)||{}.id AND records.deleted IS NOT NULL)",
+            literal(table),
+            self.table
+        )
+    }
+    /// At start: takes out what a node that ended before `Target::collect` left, whatever this one is set to. Read by
+    /// the rows of the table, usually far fewer than a day's tombstones. And the triggers for the way back to a version
+    /// without `collect`: started right after a crash of this one, it would read such a row as live, and a delete of
+    /// it there would find its tombstone and leave the row. With them the row goes with that delete, and at the latest
+    /// with its tombstone, after which nothing would say any more that it is deleted.
+    pub fn take_out_deleted(&self, db: &Connection, table: &str) -> Result<()> {
+        db.execute(
+            &format!("DELETE FROM {} WHERE NOT {}", self.table, self.live(table)),
+            [],
+        )
+        .map_err(err)?;
+        // Text functions stop at the NUL between table and id: as bytes.
+        let prefix: String = table.bytes().map(|b| format!("{b:02x}")).collect();
+        for (name, event) in [
+            (
+                "again",
+                "UPDATE OF deleted ON records WHEN NEW.deleted > OLD.deleted",
+            ),
+            ("expired", "DELETE ON records WHEN OLD.deleted IS NOT NULL"),
+        ] {
+            let trigger = ident(&format!("__murm_collected_{name}_{table}"));
+            let sql = if self.collected.is_some() {
+                format!(
+                    "CREATE TRIGGER IF NOT EXISTS {trigger} AFTER {event}
+                     AND substr(CAST(OLD.id AS BLOB),1,{}) = x'{prefix}00'
+                     BEGIN DELETE FROM {} WHERE id=CAST(substr(CAST(OLD.id AS BLOB),{}) AS TEXT); END",
+                    table.len() + 1,
+                    self.table,
+                    table.len() + 2
+                )
+            } else {
+                format!("DROP TRIGGER IF EXISTS {trigger}")
+            };
+            db.execute_batch(&sql).map_err(err)?;
         }
         Ok(())
     }

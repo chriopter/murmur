@@ -194,6 +194,10 @@ pub(crate) struct Query {
     pub params: Vec<Bound>,
     pub order: String,
     pub take: i64,
+    /// Asked of this node's own table, in which deleted rows may still lie (`Relation::collected`). Not sent: whoever
+    /// answers knows it of its own.
+    #[serde(skip)]
+    pub collected: bool,
 }
 pub(crate) const PAGE_LIMIT: i64 = 4096;
 
@@ -216,8 +220,21 @@ impl Query {
         Relation::load(db, &self.table)
     }
     fn sql(&self, relation: &Relation, more: &str) -> String {
+        // Where the predicate names the table again (`id=(SELECT min(id) FROM ..)`), it has to miss them as well: a
+        // member asking may be of a version that knows of none. Not materialized: each look keeps the table's indexes.
+        let (again, live) = if self.collected {
+            let (table, live) = (&relation.table, relation.live(&self.table));
+            (
+                format!(
+                    "WITH {table} AS NOT MATERIALIZED (SELECT * FROM main.{table} WHERE {live}) "
+                ),
+                format!(" AND {live}"),
+            )
+        } else {
+            Default::default()
+        };
         format!(
-            "SELECT {}||char(0)||id,{}{more} FROM {} WHERE ({}) ORDER BY {}, id LIMIT ? OFFSET ?",
+            "{again}SELECT {}||char(0)||id,{}{more} FROM main.{} WHERE ({}){live} ORDER BY {}, id LIMIT ? OFFSET ?",
             literal(&self.table),
             relation.payload(),
             relation.table,
@@ -341,7 +358,9 @@ impl Workspace {
     /// `create` is the table's entry of `Target::workspaces`.
     pub fn open(table: &str, create: &str) -> Result<Self> {
         let db = Connection::open_in_memory().map_err(err)?;
-        db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY); BEGIN")
+        // `deleted`, empty here: a predicate that reads the table a second time has to leave out what is deleted itself
+        // (`Config::collect_deletes`), and runs here too.
+        db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY,deleted INTEGER); BEGIN")
             .map_err(err)?;
         db.execute_batch(create).map_err(err)?;
         let relation = Relation::load(&db, table)?;
@@ -352,7 +371,7 @@ impl Workspace {
         for hit in rows {
             let fresh = self
                 .db
-                .execute("INSERT OR IGNORE INTO records VALUES(?)", [&hit.id])
+                .execute("INSERT OR IGNORE INTO records(id) VALUES(?)", [&hit.id])
                 .map_err(err)?
                 != 0;
             let id = hit
@@ -431,6 +450,7 @@ fn live_query_needs_only_the_application_table() {
         params: vec![Bound(Value::Text("alice".into()))],
         order: "id".into(),
         take: 1,
+        collected: false,
     };
     let mut ids = Vec::new();
     query
@@ -457,6 +477,7 @@ fn requested_rows_can_span_multiple_bounded_pages() {
         params: vec![],
         order: "id".into(),
         take: 4100,
+        collected: false,
     };
     let mut ids = Vec::new();
     query
@@ -492,6 +513,7 @@ mod answer_tests {
             params: vec![],
             order: "id".into(),
             take: 1000,
+            collected: false,
         };
         (dir, db, Readers::new(path, queries), query)
     }
@@ -546,6 +568,78 @@ mod answer_tests {
         assert!(batches > 8, "{batches} batches: not several parts");
         let db = Arc::into_inner(db).unwrap().into_inner().unwrap();
         unpinned(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_long_answer_leaves_out_what_is_deleted_and_still_lies_there() {
+        let (_dir, db, readers, mut query) = store(1, 30);
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,deleted INTEGER);
+            INSERT INTO records(id,deleted) SELECT 'mail'||char(0)||id,1 FROM mail WHERE id%3=0",
+        )
+        .unwrap();
+        query.collected = true;
+        let mut got = Vec::new();
+        Arc::new(readers)
+            .answer(query, Ok, |rows| {
+                got.extend(rows.into_iter().map(|r| r.id));
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+        let live = (0..30).filter(|i| i % 3 != 0);
+        assert_eq!(
+            got,
+            live.map(|i| format!("mail\0{i:03}")).collect::<Vec<_>>()
+        );
+    }
+
+    // As a member of a version before `collect_deletes` asks: its predicate says nothing of deleted rows. The second look
+    // still goes by the index.
+    #[test]
+    fn a_second_look_at_the_table_misses_the_deleted_too() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE mail(id TEXT PRIMARY KEY, box TEXT); CREATE INDEX by_box ON mail(box,id);
+            CREATE TABLE records(id TEXT PRIMARY KEY,deleted INTEGER);
+            INSERT INTO mail VALUES('1','a'),('2','a'),('3','a'),('4','b'),('5','c');
+            INSERT INTO records VALUES('mail'||char(0)||'1',7),('mail'||char(0)||'2',7),('mail'||char(0)||'5',7),
+                ('mail'||char(0)||'3',NULL)",
+        )
+        .unwrap();
+        let ask = |predicate: &str, collected: bool| {
+            let query = Query {
+                table: "mail".into(),
+                predicate: predicate.into(),
+                params: vec![],
+                order: "id".into(),
+                take: 10,
+                collected,
+            };
+            let mut ids = Vec::new();
+            query
+                .visit(&db, |row| {
+                    ids.push(row.id.split_once('\0').unwrap().1.to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            let sql = query.sql(&Relation::load(&db, "mail").unwrap(), "");
+            let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan: Vec<String> = plan
+                .query_map([10, 0], |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(!plan.iter().any(|p| p.contains("MATERIALIZE")), "{plan:?}");
+            assert!(plan.iter().any(|p| p.contains("by_box (box=")), "{plan:?}");
+            ids
+        };
+        let oldest = "id IN (SELECT (SELECT min(m.id) FROM mail m WHERE m.box=w.value) FROM json_each('[\"a\",\"b\",\"c\"]') w)";
+        assert_eq!(ask(oldest, true), ["3", "4"]);
+        assert_eq!(ask(oldest, false), ["1", "4", "5"]);
+        let room = "id=(SELECT min(id) FROM mail WHERE box='a') AND NOT EXISTS (SELECT 1 FROM mail WHERE box='a' LIMIT 1 OFFSET 1)";
+        assert_eq!(ask(room, true), ["3"]);
+        assert!(ask(room, false).is_empty());
     }
 
     #[tokio::test]
@@ -828,6 +922,7 @@ mod answer_tests {
                         params: vec![],
                         order: order.into(),
                         take,
+                        collected: false,
                     };
                     let (whole, parts, batches) = both(&readers, &query).await;
                     let ids = |rows: &[Row]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
@@ -844,6 +939,7 @@ mod answer_tests {
                     params: vec![],
                     order: "random()".into(),
                     take,
+                    collected: false,
                 };
                 let (_, parts, _) = both(&readers, &query).await;
                 let ids: std::collections::BTreeSet<_> = parts.iter().map(|r| &r.id).collect();

@@ -270,6 +270,127 @@ mod tests {
         assert!(r.iter().all(|t| t.problem.is_none()));
     }
 
+    // Deletes collected on two of three nodes, each a node's own choice: gone for every read of every node at once,
+    // out of the table after the wait, and after a stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn collected_deletes_are_deletes_for_everyone_at_once() {
+        let mut c = test_config(
+            "[tables]\ndefault = \"synced\"\nmail = { type = \"stray\", parity = { nodes = 3 } }",
+        );
+        assert!(
+            c.collect_deletes("nothing", Duration::from_secs(3))
+                .is_err()
+        );
+        assert!(
+            c.collect_deletes("mail", Duration::from_secs(61)).is_err(),
+            "a matter of seconds"
+        );
+        c.collect_deletes("mail", Duration::from_secs(6)).unwrap();
+        let (_dir, leader, followers) = wan_cluster_of(&["b", "c"], c).await;
+        let nodes: Vec<&Node> = followers.iter().chain([&leader]).collect();
+        let lying = |node: &Node| -> i64 {
+            node.connection()
+                .unwrap()
+                .query_row("SELECT count(*) FROM stray.mail", [], |r| r.get(0))
+                .unwrap()
+        };
+        let until = async |what: &str, ok: &dyn Fn() -> bool| {
+            timeout(Duration::from_secs(20), async {
+                while !ok() {
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("never: {what}"));
+        };
+        // The first few go at once: after them the rest is collected.
+        for id in ["w1", "w2", "w3", "w4"] {
+            leader.put_stray("mail", test_row(id), &[]).await.unwrap();
+        }
+        until("every node holds them", &|| {
+            nodes.iter().all(|n| lying(n) == 4)
+        })
+        .await;
+        for id in ["w1", "w2", "w3", "w4"] {
+            leader.delete_stray("mail", id).await.unwrap();
+        }
+        until("they are gone everywhere", &|| {
+            nodes.iter().all(|n| lying(n) == 0)
+        })
+        .await;
+        for id in ["m1", "m2"] {
+            leader.put_stray("mail", test_row(id), &[]).await.unwrap();
+        }
+        until("every node holds both", &|| {
+            nodes.iter().all(|n| lying(n) == 2)
+        })
+        .await;
+        leader.delete_stray("mail", "m1").await.unwrap();
+        // Confirmed by its first holder; the others have it a moment later.
+        until("every node knows of the delete", &|| {
+            nodes.iter().all(|n| {
+                n.connection()
+                    .unwrap()
+                    .query_row(
+                        "SELECT count(*)=5 FROM stray.records WHERE deleted IS NOT NULL",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap()
+            })
+        })
+        .await;
+        for node in &nodes {
+            assert!(
+                node.get_stray_from("mail", "m1", &[])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let all = node
+                .query_stray("mail", "", &[], "", 10, &[])
+                .await
+                .unwrap();
+            assert_eq!(all.rows.len(), 1);
+            assert_eq!(all.rows[0].id, "m2");
+            // A second look at the table inside the predicate says it itself, here and at another member.
+            let oldest = "id=(SELECT min(m.id) FROM mail m WHERE NOT EXISTS(SELECT 1 FROM records r
+                WHERE r.id='mail'||char(0)||m.id AND r.deleted IS NOT NULL))";
+            for at in ["fra-1", "b", "c"] {
+                // A member just started may not be reached yet: the page says so.
+                let found = timeout(Duration::from_secs(5), async {
+                    loop {
+                        let found = node
+                            .query_stray("mail", oldest, &[], "", 10, &[at])
+                            .await
+                            .unwrap();
+                        if found.complete {
+                            break found;
+                        }
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let ids: Vec<&str> = found.rows.iter().map(|r| r.id.as_str()).collect();
+                assert_eq!(ids, ["m2"], "at {at}");
+            }
+            assert_eq!(lying(node), 2, "it still lies there");
+        }
+        until("the row is out everywhere", &|| {
+            nodes.iter().all(|n| lying(n) == 1)
+        })
+        .await;
+        leader.delete_stray("mail", "m2").await.unwrap();
+        let gone = |node: &Node| node.connection().unwrap();
+        let db = gone(&followers[0]);
+        followers[0].stop().await.unwrap();
+        let left: i64 = db
+            .query_row("SELECT count(*) FROM stray.mail", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "a stop takes out what it still has");
+    }
+
     // A config that lists only the stray table, its schema registered by the application on every node: rows are
     // written and copied with their columns, the schema's index and trigger exist on the copy holder, and the
     // tables are reported as such.

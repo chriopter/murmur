@@ -319,6 +319,7 @@ impl Node {
         let dir = cfg.node.data_dir.clone();
         let key_path = dir.join(&cfg.node.key);
         let tables = cfg.effective_tables();
+        let collected = cfg.collected.clone();
         let trust = crate::auth::Trust::of(&cfg)?;
         let founding = matches!(mode, Launch::Found);
         let (identity, store, mut target, (repair_queue, fresh_queue, repair_reader), checkpoints) =
@@ -335,7 +336,12 @@ impl Node {
                 let app = Connection::open(&app_path).map_err(err)?;
                 let meta = Connection::open(dir.join("synchronized.db")).map_err(err)?;
                 let store = Store::init_at(app_path, meta, app)?;
-                let mut target = Target::open(dir.clone(), &tables, store.events().clone())?;
+                let mut target = Target::open_collecting(
+                    dir.clone(),
+                    &tables,
+                    &collected,
+                    store.events().clone(),
+                )?;
                 // Last run by Murmur 0.1 (the whole mesh switched to this version in place): its saved repair view and
                 // sweep hold member records of that layout. They are left; the first sweep is a full one, as after a
                 // change of the parity rules. Everything else of the data dir is read as it is.
@@ -648,6 +654,8 @@ impl Node {
                 let mut last_replica = Instant::now();
                 // Whether the last foreground batch held more than one write: others are writing at the same time.
                 let mut concurrent = false;
+                // When deleted rows are due to leave their tables (`Target::collect`).
+                let mut collect: Option<Instant> = None;
                 loop {
                     let mut first = Vec::new();
                     let next = runtime.block_on(async {
@@ -662,6 +670,12 @@ impl Node {
                             job = replicas.recv() => {
                                 job.map(Some)
                             }
+                            () = async {
+                                match collect {
+                                    Some(due) => tokio::time::sleep_until(due.into()).await,
+                                    None => std::future::pending().await,
+                                }
+                            } => Some(None),
                         }
                     });
                     let Some(replica) = next else { break };
@@ -722,7 +736,17 @@ impl Node {
                                 repair_committed.notify_one();
                             }
                         }
+                        if target.collect_due().is_some_and(|due| due <= Instant::now())
+                            && let Err(e) = target.collect()
+                        {
+                            tracing::error!(%e, "deleted rows stay in their tables until the next start");
+                        }
+                        collect = target.collect_due();
                     }
+                }
+                // None left lying for a version that may not know of them.
+                if let Err(e) = writer_target.lock().unwrap().collect() {
+                    tracing::error!(%e, "deleted rows stay in their tables until the next start");
                 }
             })?;
         let n = Self(Arc::new(Inner {
@@ -2980,6 +3004,14 @@ impl Node {
             .await
     }
 
+    /// Whether deleted rows of the stray table may still lie in it here (`Config::collect_deletes`).
+    fn collects(&self, table: &str) -> bool {
+        self.0
+            .relations
+            .get(table)
+            .is_some_and(|r| r.collected.is_some())
+    }
+
     async fn visit_peer<F>(
         &self,
         peer: u64,
@@ -2990,8 +3022,9 @@ impl Node {
         F: Future<Output = Result<()>> + Send,
     {
         if peer == self.id() {
-            let readers = &self.0.query_readers;
-            return readers.answer(query.clone(), Ok, visit).await;
+            let mut query = query.clone();
+            query.collected = self.collects(&query.table);
+            return self.0.query_readers.answer(query, Ok, visit).await;
         }
         let packet = Packet {
             method: String::new(),
@@ -3084,9 +3117,11 @@ impl Node {
             params: params.iter().cloned().map(crate::value::Bound).collect(),
             order: if order_by.is_empty() { "id" } else { order_by }.into(),
             take,
+            collected: false,
         };
         if peers == [self.id()] {
-            let query = query(limit);
+            let mut query = query(limit);
+            query.collected = self.collects(table);
             let readers = self.0.query_readers.clone();
             let read = move || {
                 readers.snapshot(|db| {
@@ -12038,6 +12073,7 @@ fn slow_receivers_of_long_answers_hold_up_nobody() {
             params: vec![],
             order: "id".into(),
             take: 100,
+            collected: false,
         };
         let (open, gate) = watch::channel(false);
         let mut answers = tokio::task::JoinSet::new();

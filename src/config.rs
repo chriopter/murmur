@@ -199,6 +199,8 @@ pub enum TableDefault {
     Synced,
     Local,
 }
+/// The longest `Config::collect_deletes`: what a delete leaves lying stays a matter of seconds.
+const MOST_COLLECTED: std::time::Duration = std::time::Duration::from_secs(60);
 #[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "RawConfig")]
 pub struct Config {
@@ -209,6 +211,8 @@ pub struct Config {
     pub table_default: Option<TableDefault>,
     /// Stray schemas the application registered (`stray_schema`), by table.
     registered: BTreeMap<String, String>,
+    /// How long deleted rows of a stray table are collected (`collect_deletes`), by table.
+    pub(crate) collected: BTreeMap<String, std::time::Duration>,
     /// Test only: the full repair sweep this often instead of hourly.
     #[cfg(test)]
     pub(crate) full_repair_every: Option<std::time::Duration>,
@@ -233,6 +237,7 @@ impl TryFrom<RawConfig> for Config {
             tables,
             table_default,
             registered: BTreeMap::new(),
+            collected: BTreeMap::new(),
             #[cfg(test)]
             full_repair_every: None,
         })
@@ -399,6 +404,7 @@ impl Config {
             tables,
             table_default,
             registered: BTreeMap::new(),
+            collected: BTreeMap::new(),
             #[cfg(test)]
             full_repair_every: None,
         };
@@ -435,6 +441,34 @@ impl Config {
             )));
         }
         self.registered.insert(table.to_owned(), sql.into());
+        Ok(())
+    }
+    /// Rows of the stray table `table` that a delete removes leave its SQL table together, up to `wait` after the
+    /// first of them, in one commit: each page of the table and its indexes is written once for all of them, not once
+    /// per delete. The first few within `wait` still go in the commit of their delete: for one here and there a second
+    /// commit costs more than it saves. Zero, or never called: all do. Call it before `Node::start` /
+    /// `Node::join`; a node's own choice, the others need not know it.
+    ///
+    /// A delete counts from its own commit either way (its tombstone; every read of Murmur). Until the row is out it
+    /// still lies in the table, payload included, so SQL of the application on `stray.<table>` has to leave it out:
+    /// `NOT EXISTS (SELECT 1 FROM stray.records r WHERE r.id = '<table>' || char(0) || <table>.id AND r.deleted IS
+    /// NOT NULL)`. A trigger on DELETE of the table fires when it is taken out. The table's id is `TEXT` with the
+    /// usual collation. A node that ended without it takes these rows out at its next start.
+    pub fn collect_deletes(&mut self, table: &str, wait: std::time::Duration) -> Result<()> {
+        if !matches!(self.tables.get(table), Some(Table::Stray { .. })) {
+            return Err(err(format!("{table} is not a stray table here")));
+        }
+        if wait > MOST_COLLECTED {
+            return Err(err(format!(
+                "deletes are collected for at most {} s",
+                MOST_COLLECTED.as_secs()
+            )));
+        }
+        if wait.is_zero() {
+            self.collected.remove(table);
+        } else {
+            self.collected.insert(table.to_owned(), wait);
+        }
         Ok(())
     }
     /// Where the schema of a stray table comes from: the application's (`stray_schema`), the config's (deprecated),

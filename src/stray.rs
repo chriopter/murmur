@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::{
     fs,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Row {
@@ -141,6 +141,8 @@ struct MergeEffects {
     event: Option<RowEvent>,
     inserted_blob: Option<tempfile::TempPath>,
     unlink: Option<i64>,
+    /// The row stays in its table until `Target::collect`, at most so long.
+    collect: Option<Duration>,
 }
 
 // Prior holders for a required repair, and replacement dependencies when they changed.
@@ -198,11 +200,64 @@ pub(crate) struct Target {
     db: Connection,
     dir: PathBuf,
     events: Events,
+    collected: std::cell::RefCell<Collected>,
+}
+/// This many deleted rows are taken out at once, before their time.
+const COLLECTED_MOST: usize = 4096;
+/// So many deletes within the time they are collected for take their rows out themselves: for one here and there a
+/// second commit costs more than it saves.
+const COLLECTED_FROM: usize = 4;
+/// What `Config::collect_deletes` leaves in the tables.
+struct Collected {
+    /// Deleted rows still in their tables, by qualified id.
+    ids: Vec<String>,
+    /// When `Target::collect` takes them out.
+    due: Option<Instant>,
+    /// The last deletes, `from` at most, the oldest first.
+    recent: std::collections::VecDeque<Instant>,
+    /// `COLLECTED_FROM`.
+    from: usize,
+}
+impl Default for Collected {
+    fn default() -> Self {
+        Self {
+            ids: Vec::new(),
+            due: None,
+            recent: Default::default(),
+            from: COLLECTED_FROM,
+        }
+    }
+}
+impl Collected {
+    /// A row is deleted now: whether it stays for `Target::collect`.
+    fn stays(&mut self, wait: Duration) -> bool {
+        let now = Instant::now();
+        let many = self.recent.len() >= self.from
+            && self
+                .recent
+                .front()
+                .is_none_or(|at| now.duration_since(*at) < wait);
+        self.recent.push_back(now);
+        if self.recent.len() > self.from {
+            self.recent.pop_front();
+        }
+        many || !self.ids.is_empty()
+    }
 }
 impl Target {
+    #[cfg(test)]
     pub fn open(
         dir: PathBuf,
         config: &BTreeMap<String, crate::Table>,
+        events: Events,
+    ) -> Result<Self> {
+        Self::open_collecting(dir, config, &BTreeMap::new(), events)
+    }
+    /// `open`, the deletes of the tables in `collected` collected (`Config::collect_deletes`).
+    pub fn open_collecting(
+        dir: PathBuf,
+        config: &BTreeMap<String, crate::Table>,
+        collected: &BTreeMap<String, Duration>,
         events: Events,
     ) -> Result<Self> {
         let mut db = Connection::open(dir.join("stray.db")).map_err(err)?;
@@ -293,7 +348,13 @@ impl Target {
             let unique_name = !config
                 .keys()
                 .any(|other| other != name && other.eq_ignore_ascii_case(name));
-            relation.configure_storage(&tx, name, parity.is_none() && unique_name)?;
+            relation.configure_storage(
+                &tx,
+                name,
+                parity.is_none() && unique_name,
+                collected.get(name).copied(),
+            )?;
+            relation.take_out_deleted(&tx, name)?;
             tables.insert(name.clone(), relation);
         }
         let version: u32 = tx
@@ -351,6 +412,7 @@ impl Target {
             dir,
             tables: std::sync::Arc::new(tables),
             events,
+            collected: Default::default(),
         })
     }
     // Bind round-27 names against this node's saved membership before a restart
@@ -411,6 +473,7 @@ impl Target {
             dir: self.dir.clone(),
             tables: self.tables.clone(),
             events: self.events.clone(),
+            collected: Default::default(),
         })
     }
     /// How a query's workspace creates each stray table (`query::Workspace`).
@@ -1167,13 +1230,50 @@ impl Target {
         for write in batch {
             let result = match &commit {
                 Err(e) => Err(err(e)),
-                Ok(()) => results
-                    .next()
-                    .unwrap()
-                    .and_then(|(ack, effects)| self.publish_merge(ack, effects)),
+                Ok(()) => results.next().unwrap().and_then(|(ack, effects)| {
+                    if let Some(wait) = effects.collect {
+                        self.collect_later(write.record.row.id.clone(), wait);
+                    }
+                    self.publish_merge(ack, effects)
+                }),
             };
             let _ = write.reply.send(result);
         }
+    }
+    fn collect_later(&self, id: String, wait: Duration) {
+        let mut collected = self.collected.borrow_mut();
+        collected.ids.push(id);
+        let at = if collected.ids.len() < COLLECTED_MOST {
+            Instant::now() + wait
+        } else {
+            Instant::now()
+        };
+        collected.due = Some(collected.due.map_or(at, |due| due.min(at)));
+    }
+    /// When `collect` is due; none while nothing waits for it.
+    pub fn collect_due(&self) -> Option<Instant> {
+        self.collected.borrow().due
+    }
+    /// Takes the rows deleted since the last time out of their tables, in one commit. They are deleted since their own
+    /// (`records.deleted`): if this one fails, or the node ends before it, the next start does it.
+    pub fn collect(&self) -> Result<()> {
+        let mut ids = {
+            let mut collected = self.collected.borrow_mut();
+            collected.due = None;
+            std::mem::take(&mut collected.ids)
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Neighbours in the table and its index one after the other.
+        ids.sort_unstable();
+        let tx = self.db.unchecked_transaction().map_err(err)?;
+        for id in &ids {
+            if let Some((_, key, relation)) = named(&self.tables, id) {
+                relation.remove(&tx, key, false)?;
+            }
+        }
+        tx.commit().map_err(err)
     }
     fn publish_merge(&self, ack: CopyAck, effects: MergeEffects) -> Result<CopyAck> {
         if let Some((slot, lane)) = effects.queued {
@@ -1346,7 +1446,12 @@ impl Target {
                 if deleted.is_none()
                     && let Some((table, key, relation)) = named
                 {
-                    relation.remove(tx, key, false)?;
+                    effects.collect = relation
+                        .collected
+                        .filter(|wait| self.collected.borrow_mut().stays(*wait));
+                    if effects.collect.is_none() {
+                        relation.remove(tx, key, false)?;
+                    }
                     effects.event = Some(deletion(table, key));
                 }
                 tx.prepare_cached("UPDATE records SET value='',blob=0,digest=NULL,deleted=max(coalesce(deleted,?1),?1) WHERE slot=?2").map_err(err)?.execute(params![at,slot]).map_err(err)?;
@@ -1522,6 +1627,10 @@ impl Target {
             && let Some((table, key, relation)) = named(&self.tables, id)
         {
             relation.remove(&tx, key, deleted.is_some())?;
+            if deleted.is_some() && relation.collected.is_some() {
+                // Without its record nothing says any more that it is deleted.
+                relation.remove(&tx, key, false)?;
+            }
             if deleted.is_none() {
                 event = Some(deletion(table, key));
             }
@@ -2750,4 +2859,226 @@ fn a_clock_jump_taken_back_does_not_keep_a_return_window_open() {
     // A removal an hour ago stays open.
     let recent = BTreeMap::from([(8, now() - h)]);
     assert!(t.return_open(&recent, 8).unwrap());
+}
+
+#[cfg(test)]
+mod collected {
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn open(dir: &std::path::Path, wait: Option<Duration>) -> Target {
+        let mail = crate::Table::Stray {
+            schema: Some(
+                "CREATE TABLE IF NOT EXISTS mail(id TEXT PRIMARY KEY, sender TEXT);
+                 CREATE INDEX IF NOT EXISTS mail_by_sender ON mail(sender)"
+                    .into(),
+            ),
+            parity: None,
+        };
+        let tables = [("mail".to_owned(), mail)].into();
+        let collected = wait.map(|w| ("mail".to_owned(), w)).into_iter().collect();
+        let t =
+            Target::open_collecting(dir.into(), &tables, &collected, Default::default()).unwrap();
+        // From the first delete on: `a_few_deletes_take_their_rows_out_themselves` has the usual.
+        t.collected.borrow_mut().from = 0;
+        t
+    }
+
+    #[test]
+    fn a_few_deletes_take_their_rows_out_themselves() {
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_millis(400);
+        let t = open(dir.path(), Some(wait));
+        t.collected.borrow_mut().from = COLLECTED_FROM;
+        write(&t, &["a", "b", "c", "d", "e", "f", "g", "h"], None);
+        for (n, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            write(&t, &[id], Some(now()));
+            assert_eq!(lying(&t).len(), 7 - n, "{id} at once");
+        }
+        assert!(t.collect_due().is_none());
+        write(&t, &["e"], Some(now()));
+        write(&t, &["f"], Some(now()));
+        assert_eq!(lying(&t), ["e", "f", "g", "h"], "many at a time stay");
+        assert_eq!(found(&t), ["g", "h"]);
+        t.collect().unwrap();
+        assert_eq!(lying(&t), ["g", "h"]);
+        // Quiet again: as at first.
+        std::thread::sleep(wait);
+        write(&t, &["g"], Some(now()));
+        assert_eq!(lying(&t), ["h"]);
+        assert!(t.collect_due().is_none());
+    }
+
+    fn write(t: &Target, ids: &[&str], deleted: Option<i64>) {
+        let mut replies = Vec::new();
+        let batch = ids.iter().map(|id| {
+            let (mut write, reply) = test_write(&format!("mail\0{id}"));
+            write.record.deleted = deleted;
+            if deleted.is_none() {
+                write.record.row.value = "{\"sender\":\"ann\"}".into();
+            }
+            replies.push(reply);
+            write
+        });
+        t.write_batch(batch.collect());
+        for mut reply in replies {
+            reply.try_recv().unwrap().unwrap().require_stored().unwrap();
+        }
+    }
+
+    fn lying(t: &Target) -> Vec<String> {
+        let mut rows = t.db.prepare("SELECT id FROM mail ORDER BY id").unwrap();
+        rows.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn found(t: &Target) -> Vec<String> {
+        let query = crate::query::Query {
+            table: "mail".into(),
+            predicate: "sender='ann' OR 1".into(),
+            params: vec![],
+            order: "id".into(),
+            take: 10,
+            collected: t.tables["mail"].collected.is_some(),
+        };
+        let mut ids = Vec::new();
+        query
+            .visit(&t.db, |row| {
+                ids.push(row.id.split_once('\0').unwrap().1.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        ids
+    }
+
+    #[test]
+    fn deleted_rows_are_gone_at_once_and_leave_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open(dir.path(), Some(WAIT));
+        write(&t, &["a", "b", "c"], None);
+        assert!(t.collect_due().is_none());
+        let before = Instant::now();
+        write(&t, &["a"], Some(now()));
+        let due = t.collect_due().unwrap();
+        assert!(due >= before + WAIT && due <= Instant::now() + WAIT);
+        write(&t, &["b"], Some(now()));
+        // Deleted again: nothing more to collect, and the first sets the time.
+        write(&t, &["b"], Some(now()));
+        assert_eq!(t.collect_due(), Some(due));
+        assert_eq!(lying(&t), ["a", "b", "c"]);
+        assert_eq!(found(&t), ["c"]);
+        let relation = &t.tables["mail"];
+        assert_eq!(relation.point(&t.db, "a").unwrap(), None);
+        assert!(relation.point(&t.db, "c").unwrap().is_some());
+        let tomb = t.lookup("mail\0a").unwrap().unwrap();
+        assert!(tomb.deleted.is_some() && tomb.row.value.is_empty());
+        t.collect().unwrap();
+        assert_eq!(lying(&t), ["c"]);
+        assert!(t.collect_due().is_none());
+        // A late copy does not come back.
+        write_refused(&t, "a");
+        assert_eq!(lying(&t), ["c"]);
+    }
+
+    fn write_refused(t: &Target, id: &str) {
+        let (mut write, mut reply) = test_write(&format!("mail\0{id}"));
+        write.record.deleted = None;
+        write.record.row.value = "{\"sender\":\"ann\"}".into();
+        t.write_batch(vec![write]);
+        assert!(reply.try_recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_start_takes_out_what_a_crash_left() {
+        for next in [Some(WAIT), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let t = open(dir.path(), Some(WAIT));
+            write(&t, &["a", "b"], None);
+            write(&t, &["a"], Some(now()));
+            drop(t);
+            let t = open(dir.path(), next);
+            assert_eq!(lying(&t), ["b"], "{next:?}");
+            assert_eq!(found(&t), ["b"], "{next:?}");
+            let triggers: i64 =
+                t.db.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='trigger'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(triggers, if next.is_some() { 2 } else { 0 });
+        }
+    }
+
+    // A version without `collect`, started on what a crash left: its second delete of a row (what an application does
+    // that was handed it again) writes the tombstone's time alone, which takes the row out. A repeated copy of the
+    // same tombstone does not: it would undo the collecting.
+    #[test]
+    fn the_version_before_takes_out_what_it_deletes_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open(dir.path(), Some(WAIT));
+        write(&t, &["a", "b", "c"], None);
+        write(&t, &["a", "b"], Some(1_000));
+        write(&t, &["a", "b"], Some(1_000));
+        assert_eq!(lying(&t), ["a", "b", "c"]);
+        drop(t);
+        let before = Connection::open(dir.path().join("stray.db")).unwrap();
+        before
+            .execute(
+                "UPDATE records SET value='',blob=0,digest=NULL,deleted=max(coalesce(deleted,?1),?1) WHERE id=?2",
+                params![2_000, "mail\0a"],
+            )
+            .unwrap();
+        let left = || -> String {
+            before
+                .query_row("SELECT group_concat(id) FROM mail", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(left(), "b,c");
+        // Never deleted again there: gone with its tombstone.
+        before
+            .execute("DELETE FROM records WHERE deleted < 1500", [])
+            .unwrap();
+        assert_eq!(left(), "c");
+    }
+
+    // The copy of a holder that is none any more goes with its record: without it the row would be a live one again.
+    #[test]
+    fn a_tombstone_given_away_takes_its_row_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = open(dir.path(), Some(WAIT));
+        write(&t, &["a"], None);
+        write(&t, &["a"], Some(1_000));
+        t.discard("mail\0a", Some(1_000), false).unwrap();
+        assert!(lying(&t).is_empty() && found(&t).is_empty());
+        t.collect().unwrap();
+    }
+
+    #[test]
+    fn many_deleted_rows_do_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open(dir.path(), Some(WAIT));
+        let ids: Vec<String> = (0..COLLECTED_MOST).map(|i| format!("{i:05}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        write(&t, &ids, None);
+        write(&t, &ids[1..], Some(now()));
+        assert!(t.collect_due().unwrap() > Instant::now());
+        write(&t, &ids[..1], Some(now()));
+        assert!(t.collect_due().unwrap() <= Instant::now());
+        t.collect().unwrap();
+        assert!(lying(&t).is_empty());
+    }
+
+    #[test]
+    fn without_it_a_delete_takes_its_row_out_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open(dir.path(), None);
+        write(&t, &["a", "b"], None);
+        write(&t, &["a"], Some(now()));
+        assert_eq!(lying(&t), ["b"]);
+        assert!(t.collect_due().is_none());
+    }
 }

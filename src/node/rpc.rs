@@ -414,8 +414,9 @@ impl Mesh for Node {
         same_wire(&req)?;
         let sender = self.require_member(&req)?;
         self.note_inbound_peer(sender);
-        let query: crate::query::Query =
+        let mut query: crate::query::Query =
             crate::codec::from_slice(&req.get_ref().data).map_err(invalid)?;
+        query.collected = self.collects(&query.table);
         let readers = self.0.query_readers.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tokio::spawn(async move {
