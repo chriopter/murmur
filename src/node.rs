@@ -1838,7 +1838,11 @@ impl Node {
                     )]))
                     .await;
             }
-            if self.0.links.store.stale() {
+            #[cfg(test)]
+            let stops = !rpc::STAYS_UP.lock().unwrap().contains(&self.id());
+            #[cfg(not(test))]
+            let stops = true;
+            if stops && self.0.links.store.stale() {
                 let _ = self.0.fault.set(OLD_COPY.into());
                 // Nothing leaves or enters already. Not from here: stopping waits for this task.
                 let node = self.clone();
@@ -6765,8 +6769,11 @@ async fn an_older_copy_takes_nothing_from_a_removed_node() {
     .await
     .unwrap();
     let link = z.0.links.get(old.id()).unwrap();
+    // It would stop itself within a moment, and the call find nobody.
+    rpc::STAYS_UP.lock().unwrap().insert(old.id());
     old.0.links.store.marks.lock().unwrap().stale = true;
     let answer = link.call::<_, Vec<Salvaged>>("salvage", &records).await;
+    rpc::STAYS_UP.lock().unwrap().remove(&old.id());
     assert!(
         answer
             .as_ref()

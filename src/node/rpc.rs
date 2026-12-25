@@ -114,6 +114,10 @@ pub(super) static HOLD_DRAIN_ANSWERS: std::sync::Mutex<BTreeSet<u64>> =
 #[cfg(test)]
 pub(super) static HELD_DRAIN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// These nodes do not stop when they learn that they are an older copy: what they refuse until then can be asked.
+#[cfg(test)]
+pub(super) static STAYS_UP: std::sync::Mutex<BTreeSet<u64>> =
+    std::sync::Mutex::new(BTreeSet::new());
 /// Snapshots from these senders wait at the receiver until they are taken out again; `true` once one waits.
 #[cfg(test)]
 pub(super) static HOLD_SNAPSHOTS_FROM: std::sync::Mutex<BTreeMap<u64, bool>> =
