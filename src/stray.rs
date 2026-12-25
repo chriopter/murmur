@@ -202,8 +202,10 @@ pub(crate) struct Target {
     events: Events,
     collected: std::cell::RefCell<Collected>,
 }
-/// This many deleted rows are taken out at once, before their time.
-const COLLECTED_MOST: usize = 4096;
+/// This many deleted rows are taken out at once, before their time: until then every read of the application steps over
+/// them, and the writer waits while they leave (looked at after each batch, so a batch more may lie there). A commit for
+/// some hundreds writes each page about as seldom as one for thousands.
+const COLLECTED_MOST: usize = 256;
 /// So many deletes within the time they are collected for take their rows out themselves: for one here and there a
 /// second commit costs more than it saves.
 const COLLECTED_FROM: usize = 4;
@@ -3070,6 +3072,42 @@ mod collected {
         assert!(t.collect_due().unwrap() <= Instant::now());
         t.collect().unwrap();
         assert!(lying(&t).is_empty());
+    }
+
+    // Taken out before its time or not, a crash at any moment of it: what is deleted stays deleted, what is not stays.
+    #[test]
+    fn a_crash_around_an_early_taking_out_loses_and_brings_back_nothing() {
+        for stage in ["before", "during", "after"] {
+            for next in [Some(WAIT), None] {
+                let dir = tempfile::tempdir().unwrap();
+                let t = open(dir.path(), Some(WAIT));
+                let ids: Vec<String> = (0..COLLECTED_MOST + 8).map(|i| format!("{i:05}")).collect();
+                let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                let (kept, gone) = ids.split_at(8);
+                write(&t, &ids, None);
+                write(&t, gone, Some(now()));
+                assert!(t.collect_due().unwrap() <= Instant::now(), "due early");
+                assert_eq!(lying(&t).len(), ids.len());
+                match stage {
+                    "before" => {}
+                    "during" => {
+                        // The half of it, not committed.
+                        t.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                        for id in &gone[..gone.len() / 2] {
+                            t.tables["mail"].remove(&t.db, id, false).unwrap();
+                        }
+                    }
+                    _ => t.collect().unwrap(),
+                }
+                drop(t);
+                let t = open(dir.path(), next);
+                assert_eq!(lying(&t), kept, "{stage}");
+                assert_eq!(found(&t), kept, "{stage}");
+                write_refused(&t, gone[0]);
+                write_refused(&t, gone[gone.len() - 1]);
+                assert_eq!(lying(&t), kept, "{stage}");
+            }
+        }
     }
 
     #[test]
