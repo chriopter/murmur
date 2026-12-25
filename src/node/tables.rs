@@ -391,6 +391,121 @@ mod tests {
         assert_eq!(left, 0, "a stop takes out what it still has");
     }
 
+    // A node that holds none of its own gives a tombstone away and gets a late copy of the row before it collected: the
+    // holders know of the delete, so the copy leaves that node too, as it does where nothing is collected, and no read
+    // of any node finds it any more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_copy_of_a_deleted_row_comes_back_for_nobody() {
+        for wait in [0, 6] {
+            let mut c = test_config(
+                "[tables]\ndefault = \"synced\"\nmail = { type = \"stray\", parity = { nodes = 2 } }",
+            );
+            c.collect_deletes("mail", Duration::from_secs(wait))
+                .unwrap();
+            let (_dir, leader, followers) = wan_cluster_of(&["b", "c"], c).await;
+            let nodes: Vec<&Node> = followers.iter().chain([&leader]).collect();
+            let count = |node: &Node, sql: &str| -> i64 {
+                node.connection()
+                    .unwrap()
+                    .query_row(sql, [], |r| r.get(0))
+                    .unwrap()
+            };
+            const RECORDS: &str = "SELECT count(*) FROM stray.records";
+            const ALL: &str =
+                "SELECT (SELECT count(*) FROM stray.records) + (SELECT count(*) FROM stray.mail)
+                + (SELECT count(*) FROM stray.spread)";
+            let until = async |what: &str, ok: &dyn Fn() -> bool| {
+                timeout(Duration::from_secs(20), async {
+                    while !ok() {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("never: {what} ({wait} s)"));
+            };
+            let ids: Vec<String> = (0..24).map(|i| format!("m{i}")).collect();
+            for id in &ids {
+                leader
+                    .put_stray("mail", test_row(id), &["b"])
+                    .await
+                    .unwrap();
+            }
+            until("two copies of each", &|| {
+                nodes.iter().map(|n| count(n, RECORDS)).sum::<i64>() == 48
+            })
+            .await;
+            for id in &ids {
+                leader.delete_stray("mail", id).await.unwrap();
+            }
+            until("every holder knows", &|| {
+                nodes
+                    .iter()
+                    .map(|n| {
+                        count(
+                            n,
+                            "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL",
+                        )
+                    })
+                    .sum::<i64>()
+                    == 48
+            })
+            .await;
+            let mut late = 0;
+            for node in &nodes {
+                for id in &ids {
+                    let sql = format!(
+                        "SELECT count(*) FROM stray.records WHERE id='mail'||char(0)||'{id}'"
+                    );
+                    if count(node, &sql) != 0 {
+                        continue;
+                    }
+                    late += 1;
+                    let key = format!("mail\0{id}");
+                    // As a holder has it, its address too.
+                    let held = nodes.iter().find(|n| count(n, &sql) != 0).unwrap();
+                    let of = key.clone();
+                    let tomb = held
+                        .with_target(move |t| t.lookup(&of))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let live = |deleted| {
+                        let mut record = tomb.clone();
+                        record.deleted = deleted;
+                        if deleted.is_none() {
+                            record.row.value = test_row(id).value;
+                        }
+                        record
+                    };
+                    // Its live copy, its delete, given away, and the live copy once more.
+                    node.first_copy(live(None)).await.unwrap();
+                    node.first_copy(live(Some(crate::stray::now())))
+                        .await
+                        .unwrap();
+                    until("given away", &|| count(node, &sql) == 0).await;
+                    node.first_copy(live(None)).await.unwrap();
+                }
+            }
+            assert_eq!(late, 24, "each has one node without a copy");
+            until("nothing of them but the holders' tombstones", &|| {
+                nodes.iter().map(|n| count(n, ALL)).sum::<i64>() == 48
+            })
+            .await;
+            for at in &nodes {
+                let page = at.query_stray("mail", "", &[], "", 100, &[]).await.unwrap();
+                assert!(page.rows.is_empty() && page.complete, "{wait} s");
+                for id in &ids {
+                    let found = at.get_stray_from("mail", id, &[]).await.unwrap();
+                    assert!(found.is_none(), "{id} is back ({wait} s)");
+                }
+            }
+            for n in followers {
+                n.stop().await.unwrap();
+            }
+            leader.stop().await.unwrap();
+        }
+    }
+
     // A config that lists only the stray table, its schema registered by the application on every node: rows are
     // written and copied with their columns, the schema's index and trigger exist on the copy holder, and the
     // tables are reported as such.

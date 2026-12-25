@@ -1271,8 +1271,16 @@ impl Target {
         ids.sort_unstable();
         let tx = self.db.unchecked_transaction().map_err(err)?;
         for id in &ids {
-            if let Some((_, key, relation)) = named(&self.tables, id) {
-                relation.remove(&tx, key, false)?;
+            // Its tombstone may be gone and the row here once more meanwhile: that one stays.
+            if let Some((table, key, relation)) = named(&self.tables, id) {
+                tx.prepare_cached(&format!(
+                    "DELETE FROM {} WHERE id=? AND NOT {}",
+                    relation.table,
+                    relation.live(table)
+                ))
+                .map_err(err)?
+                .execute([key])
+                .map_err(err)?;
             }
         }
         tx.commit().map_err(err)
@@ -3057,6 +3065,68 @@ mod collected {
         t.discard("mail\0a", Some(1_000), false).unwrap();
         assert!(lying(&t).is_empty() && found(&t).is_empty());
         t.collect().unwrap();
+    }
+
+    // Its tombstone given away, the same row comes once more before the collecting: it is a live one.
+    #[test]
+    fn a_row_that_comes_again_is_not_taken_out_with_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = open(dir.path(), Some(WAIT));
+        write(&t, &["a"], None);
+        write(&t, &["a"], Some(1_000));
+        t.discard("mail\0a", Some(1_000), false).unwrap();
+        write(&t, &["a"], None);
+        assert_eq!(lying(&t), ["a"]);
+        t.collect().unwrap();
+        assert_eq!(lying(&t), ["a"]);
+        assert!(t.lookup("mail\0a").unwrap().unwrap().deleted.is_none());
+    }
+
+    // The same, and the node ends in between: stopped (it collects) or killed (the next start takes out what is deleted).
+    // The row stays with its record, readable for repair and handover; what is deleted stays deleted.
+    #[test]
+    fn a_row_that_comes_again_outlives_a_stop_and_a_crash() {
+        for stopped in [true, false] {
+            for next in [Some(WAIT), None] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut t = open(dir.path(), Some(WAIT));
+                write(&t, &["a", "b", "c"], None);
+                write(&t, &["a", "b"], Some(1_000));
+                t.discard("mail\0a", Some(1_000), false).unwrap();
+                write(&t, &["a"], None);
+                if stopped {
+                    t.collect().unwrap();
+                }
+                drop(t);
+                let t = open(dir.path(), next);
+                let why = format!("stopped {stopped}, then {next:?}");
+                assert_eq!(lying(&t), ["a", "c"], "{why}");
+                assert_eq!(found(&t), ["a", "c"], "{why}");
+                let all = t.batch(0, 10, None).unwrap();
+                assert_eq!(all.len(), 3, "{why}");
+                write_refused(&t, "b");
+                write(&t, &["a"], Some(now()));
+                t.collect().unwrap();
+                assert_eq!(lying(&t), ["c"], "{why}");
+                write_refused(&t, "a");
+            }
+        }
+    }
+
+    // Come again and deleted again before the collecting: that one goes too.
+    #[test]
+    fn a_row_that_comes_again_and_is_deleted_again_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = open(dir.path(), Some(WAIT));
+        write(&t, &["a", "b"], None);
+        write(&t, &["a"], Some(1_000));
+        t.discard("mail\0a", Some(1_000), false).unwrap();
+        write(&t, &["a"], None);
+        write(&t, &["a"], Some(2_000));
+        assert_eq!(found(&t), ["b"]);
+        t.collect().unwrap();
+        assert_eq!(lying(&t), ["b"]);
+        write_refused(&t, "a");
     }
 
     #[test]
