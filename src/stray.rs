@@ -1252,6 +1252,12 @@ impl Target {
         };
         collected.due = Some(collected.due.map_or(at, |due| due.min(at)));
     }
+    /// As if the process ended here: what waits to leave the tables lies there at the next start.
+    #[cfg(test)]
+    pub(crate) fn forget_collected(&self) {
+        let mut collected = self.collected.borrow_mut();
+        (collected.ids, collected.due) = (Vec::new(), None);
+    }
     /// When `collect` is due; none while nothing waits for it.
     pub fn collect_due(&self) -> Option<Instant> {
         self.collected.borrow().due

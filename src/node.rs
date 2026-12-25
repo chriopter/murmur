@@ -34,6 +34,8 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
+#[cfg(test)]
+mod as_oy;
 mod audit;
 mod detector;
 mod dispatch;
@@ -5611,6 +5613,16 @@ fn test_config(tables: &str) -> Config {
     ))
     .unwrap();
     cfg.cluster.operator_keys = vec![crate::auth::testing::pin()];
+    // `MURM_TEST_COLLECT`: every test with the deletes of its stray tables collected for that many seconds.
+    if let Ok(secs) = std::env::var("MURM_TEST_COLLECT") {
+        let strays = cfg.tables.iter();
+        let strays = strays.filter(|(_, t)| matches!(t, crate::Table::Stray { .. }));
+        let strays: Vec<String> = strays.map(|(name, _)| name.clone()).collect();
+        for table in strays {
+            cfg.collect_deletes(&table, Duration::from_secs(secs.parse().unwrap()))
+                .unwrap();
+        }
+    }
     cfg
 }
 // An authorization of the test operator for node key `key` as `name`, through member `via`.

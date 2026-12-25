@@ -842,15 +842,21 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn seeded_home_flaps_recover_acknowledged_versions() {
+        home_flaps(Duration::ZERO).await;
+    }
+    // Deletes collected, as Oy has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn seeded_home_flaps_recover_acknowledged_versions_while_deletes_are_collected() {
+        home_flaps(as_oy::COLLECT).await;
+    }
+    async fn home_flaps(collect: Duration) {
         // Set the count and first seed to replay any failure without depending
         // on a random clock. Each seed has an independent key set and restart.
         let first: u64 = std::env::var("MURM_FLAP_FIRST").map_or(0, |v| v.parse().unwrap());
         let count: u64 = std::env::var("MURM_FLAP_COUNT").map_or(3, |v| v.parse().unwrap());
-        let (_dir, leader, mut nodes) = wan_cluster_configured(
-            &["writer", "a", "b"],
-            "[tables.mail]\ntype='stray'\nparity.nodes=2",
-        )
-        .await;
+        let mut cfg = test_config("[tables.mail]\ntype='stray'\nparity.nodes=2");
+        cfg.collect_deletes("mail", collect).unwrap();
+        let (_dir, leader, mut nodes) = wan_cluster_of(&["writer", "a", "b"], cfg).await;
         for seed in first..first + count {
             eprintln!("home-flap seed {seed}");
             let mut state = seed + 1;
