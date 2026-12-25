@@ -1,6 +1,17 @@
 use futures_util::future::join_all;
 use murmur::{Authorization, Config, Grant, Node, OperatorKey, Row};
 use std::{path::PathBuf, time::Duration};
+
+/// Where a node listens: an address of the loopback net that is its alone, so that a test that starts it again finds its
+/// port free. On 127.0.0.1 the kernel may have given it to anyone in between.
+fn own_address() -> std::net::SocketAddr {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Relaxed);
+    let process = 1 + (std::process::id() % 254) as u8;
+    let ip = std::net::Ipv4Addr::new(127, process, (n / 254) as u8, 1 + (n % 254) as u8);
+    (ip, 0).into()
+}
 // The operator key of these tests; every config pins it.
 fn operator() -> OperatorKey {
     OperatorKey::from_seed(&[7u8; 32]).unwrap()
@@ -77,7 +88,7 @@ impl Cluster {
         let mut cfg = vec![];
         let mut nodes: Vec<Node> = vec![];
         for i in 0..size {
-            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpListener::bind(own_address()).await.unwrap();
             let mut c = config.clone();
             c.node.listen = socket.local_addr().unwrap();
             c.node.data_dir = dir.join(i.to_string());
@@ -320,7 +331,7 @@ async fn authorization_replay_and_revocation() {
     let c = Cluster::start(3).await;
     let leader = &c.nodes[0];
     let mut cfg = c.cfg[0].clone();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = own_address();
     cfg.node.id = "guest".into();
     cfg.node.data_dir = c.dir.join("guest");
     let token = authorize(&cfg, leader);
@@ -655,7 +666,7 @@ async fn removing_then_reusing_a_name_preserves_the_old_home() {
     let reader = &c.nodes[1];
     let mut cfg = c.cfg[0].clone();
     cfg.node.id = "C".into();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = own_address();
     cfg.node.data_dir = c.dir.join("first-C");
     let old = Node::join(cfg.clone(), &authorize(&cfg, leader))
         .await
@@ -2754,7 +2765,7 @@ async fn twenty_node_steady_state_rpc_rate_stays_bounded() {
     let mut cfg = Vec::with_capacity(20);
     let mut sockets = Vec::with_capacity(20);
     for i in 0..20 {
-        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpListener::bind(own_address()).await.unwrap();
         let mut c = config.clone();
         c.node.listen = socket.local_addr().unwrap();
         c.node.data_dir = dir.join(i.to_string());
@@ -2863,7 +2874,7 @@ async fn bench_stray_group_commit() {
     let dir = tempfile::tempdir_in(root).unwrap();
     let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
     cfg.node.data_dir = dir.path().into();
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpListener::bind(own_address()).await.unwrap();
     let node = Node::found_from_listener(cfg, socket).await.unwrap();
     let start = std::time::Instant::now();
     let mut tasks = tokio::task::JoinSet::new();
@@ -3032,7 +3043,7 @@ async fn bench_two_copies(mixed: bool) {
 async fn join_waits_out_an_election() {
     let mut c = Cluster::start(3).await;
     let mut cfg = c.cfg[2].clone();
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpListener::bind(own_address()).await.unwrap();
     cfg.node.listen = socket.local_addr().unwrap();
     drop(socket);
     cfg.node.data_dir = c.dir.join("3");
@@ -3498,7 +3509,7 @@ async fn join_copies_only_rows_with_new_holders() {
     let mut cfg = c.cfg[0].clone();
     cfg.node.id = "peer-3".into();
     cfg.node.data_dir = c.dir.join("3");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = own_address();
     let fourth = Node::join(cfg.clone(), &authorize(&cfg, &c.nodes[0]))
         .await
         .unwrap();
@@ -3654,7 +3665,7 @@ async fn singleton_rows_survive_restart_and_repair_on_first_join() {
 
     let mut cfg = c.cfg[0].clone();
     cfg.node.id = "second".into();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = own_address();
     cfg.node.data_dir = c.dir.join("second");
     eventually(|| first.leader() == Some(first.id())).await;
     let second = Node::join(cfg.clone(), &authorize(&cfg, first))

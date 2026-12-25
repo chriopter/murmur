@@ -193,7 +193,7 @@ async fn a_leader_without_a_majority_stops_serving() {
 async fn a_learner_cut_off_from_the_only_voter_stops_serving_and_comes_back() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.node.data_dir = dir.path().join("voter");
     cfg.cluster.voters = 1;
     let voter = Node::found(cfg.clone()).await.unwrap();

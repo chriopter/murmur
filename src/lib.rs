@@ -104,3 +104,16 @@ pub(crate) fn io_to_status(e: std::io::Error) -> tonic::Status {
         _ => tonic::Status::failed_precondition(e.to_string()),
     }
 }
+
+/// Where a node of a test listens: an address of the loopback net that is this node's alone. A test that stops a node
+/// and starts it again needs its port back, and on 127.0.0.1 the kernel may have given it to anyone in between: another
+/// test, or any program that opened a connection.
+#[cfg(test)]
+pub(crate) fn test_listen() -> std::net::SocketAddr {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Relaxed);
+    let process = 1 + (std::process::id() % 254) as u8;
+    let ip = std::net::Ipv4Addr::new(127, process, (n / 254) as u8, 1 + (n % 254) as u8);
+    (ip, 0).into()
+}

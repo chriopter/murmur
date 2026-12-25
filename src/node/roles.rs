@@ -127,7 +127,7 @@ fn role_of(n: &Node, role: Role, issued: u64) -> crate::auth::Authorization {
 }
 async fn found(dir: &std::path::Path, seats: usize) -> (Config, Node) {
     let mut cfg = test_config("");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.node.data_dir = dir.join("fsn-1");
     cfg.node.id = "fsn-1".into();
     cfg.cluster.voters = seats;

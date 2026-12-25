@@ -5343,7 +5343,7 @@ async fn founding_a_mesh_requires_explicit_opt_in() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("");
     cfg.node.data_dir = dir.path().into();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.cluster.seeds.clear();
 
     // No key: it is made on the machine first, not by a start.
@@ -5398,7 +5398,7 @@ async fn cancelling_a_queued_write_does_not_submit_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("");
     cfg.node.data_dir = dir.path().into();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     let node = Node::found(cfg).await.unwrap();
     node.execute_synced("CREATE TABLE account(id INTEGER PRIMARY KEY)", &[])
         .await
@@ -5690,7 +5690,7 @@ async fn wan_cluster_configured(
 #[cfg(test)]
 async fn wan_cluster_of(names: &[&str], mut cfg: Config) -> (tempfile::TempDir, Node, Vec<Node>) {
     let dir = tempfile::tempdir().unwrap();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.node.data_dir = dir.path().join("leader");
     cfg.cluster.voters = 3;
     let leader = Node::found(cfg.clone()).await.unwrap();
@@ -7670,7 +7670,7 @@ async fn a_join_on_a_leader_without_a_majority_gives_up_in_time() {
         f.stop().await.unwrap();
     }
     let mut cfg = leader.0.cfg.clone();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.node.id = "joiner".into();
     cfg.node.data_dir = dir.path().join("joiner");
     let token = authorize(&cfg, &leader);
@@ -8111,7 +8111,7 @@ fn joiner_config(dir: &tempfile::TempDir, like: &Node) -> Config {
     let mut cfg = like.0.cfg.clone();
     cfg.node.id = "joiner".into();
     cfg.node.data_dir = dir.path().join("joiner");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg
 }
 
@@ -8223,7 +8223,7 @@ async fn a_removed_key_never_joins_again_even_with_a_fresh_authorization() {
         fresh.node.data_dir.join(&fresh.node.key),
     )
     .unwrap();
-    fresh.node.listen = "127.0.0.1:0".parse().unwrap();
+    fresh.node.listen = crate::test_listen();
     let refused = timeout(
         Duration::from_secs(20),
         Node::join(fresh.clone(), &authorize(&fresh, &leader)),
@@ -8331,7 +8331,7 @@ async fn the_upgrade_check_names_what_keeps_the_mesh_from_an_update() {
     // A mesh of one, that nobody joined: nothing.
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.node.data_dir = dir.path().join("alone");
     let alone = Node::found(cfg).await.unwrap();
     timeout(Duration::from_secs(10), async {
@@ -8419,7 +8419,7 @@ async fn a_voter_cut_off_alone_does_not_depose_the_leader_when_it_returns() {
 async fn the_idempotent_write_of_the_spec_runs_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.node.data_dir = dir.path().join("only");
     let node = Node::found(cfg).await.unwrap();
     timeout(Duration::from_secs(10), async {
@@ -8583,7 +8583,8 @@ async fn a_join_without_a_valid_authorization_is_refused_for_good() {
             "{what}: no retry can change this: {refused}"
         );
     }
-    // As `join` does: a refusal whose alert was lost because the member closed first is asked again.
+    // As `join` does: a refusal whose alert was lost because the member closed first is asked again. Whether that
+    // shows as a reset or as a request canceled on a closed connection is a race.
     let refused = |shown: crate::auth::Identity, request: JoinRequest| {
         let member = leader.0.peer.clone();
         async move {
@@ -8593,9 +8594,7 @@ async fn a_join_without_a_valid_authorization_is_refused_for_good() {
                     .call_as_guest::<_, (Roster, u64)>("join", &request)
                     .await;
                 match answer {
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
-                        sleep(Duration::from_millis(100)).await
-                    }
+                    Err(e) if join_retryable(&e) => sleep(Duration::from_millis(100)).await,
                     other => return other.map(|_| ()).unwrap_err(),
                 }
             }
@@ -8682,7 +8681,7 @@ async fn a_wiped_voter_retrying_its_join_at_a_new_leader_is_refused() {
     .await
     .expect("slow not removed");
     let mut cfg = joiner_config(&dir, &leader);
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     let key = crate::auth::Identity::open_or_create(&cfg.node.data_dir.join(&cfg.node.key))
         .unwrap()
         .key();
@@ -8927,7 +8926,7 @@ async fn an_operator_key_is_replaced_by_the_pins_in_the_config() {
     let old = crate::auth::testing::operator();
     let new = crate::auth::OperatorKey::from_seed(&[8; crate::auth::SEED_LEN]).unwrap();
     let mut cfg = test_config("");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.cluster.voters = 1;
     cfg.node.data_dir = dir.path().join("leader");
     let leader = Node::found(cfg.clone()).await.unwrap();
@@ -9100,7 +9099,7 @@ fn what_a_join_and_an_admission_weigh() {
 async fn start_and_found_say_when_the_data_dir_can_never_do_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.node.data_dir = dir.path().join("empty");
     let error = Node::start(cfg.clone()).await.map(|_| ()).unwrap_err();
     assert_eq!(
@@ -9122,7 +9121,7 @@ async fn start_and_found_say_when_the_data_dir_can_never_do_it() {
 async fn a_snapshot_that_arrives_after_the_node_learned_it_is_an_older_copy_is_not_installed() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.cluster.voters = 1;
     cfg.node.data_dir = dir.path().join("leader");
     let leader = Node::found(cfg.clone()).await.unwrap();
@@ -9203,7 +9202,7 @@ async fn a_snapshot_already_handed_to_raft_is_not_installed_once_the_node_learns
  {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.cluster.voters = 1;
     cfg.node.data_dir = dir.path().join("leader");
     let leader = Node::found(cfg.clone()).await.unwrap();
@@ -10613,7 +10612,7 @@ async fn control_ping_passes_a_throttled_and_stalled_bulk_connection() {
 async fn three_new_followers_stream_a_purged_database() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.cluster.voters = 1;
     cfg.node.data_dir = dir.path().join("leader");
     let leader = Node::found(cfg.clone()).await.unwrap();
@@ -11067,7 +11066,7 @@ async fn removing_one_of_two_members_that_hold_the_same_rows_completes() {
         "CREATE TABLE IF NOT EXISTS note(id TEXT PRIMARY KEY, body TEXT)",
     )
     .unwrap();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.node.data_dir = dir.path().join("one");
     cfg.node.zone = "fsn".into();
     cfg.cluster.voters = 3;
@@ -11193,7 +11192,7 @@ async fn removing_a_member_whose_rows_the_other_released_completes() {
         "CREATE TABLE IF NOT EXISTS note(id TEXT PRIMARY KEY, body TEXT)",
     )
     .unwrap();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.node.data_dir = dir.path().join("one");
     cfg.node.zone = "fsn".into();
     cfg.cluster.voters = 3;
@@ -11373,7 +11372,7 @@ async fn burst_of_concurrent_first_copies_groups_into_few_transactions() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("[tables.mail]\ntype='stray'\nparity.nodes=2");
     cfg.node.data_dir = dir.path().into();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     let node = Node::found(cfg).await.unwrap();
     stop_maintenance(&node).await;
 
@@ -11423,7 +11422,7 @@ async fn first_copy_callers_resolve_only_after_commit() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("[tables.mail]\ntype='stray'\nparity.nodes=2");
     cfg.node.data_dir = dir.path().into();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     let node = Node::found(cfg).await.unwrap();
     stop_maintenance(&node).await;
 
@@ -11523,7 +11522,7 @@ async fn failing_group_commit_fails_all_callers_of_that_batch() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config("[tables.mail]\ntype='stray'\nparity.nodes=2");
     cfg.node.data_dir = dir.path().into();
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     let node = Node::found(cfg).await.unwrap();
     stop_maintenance(&node).await;
 
@@ -11720,7 +11719,7 @@ async fn a_key_no_operator_authorized_is_not_taken_though_the_leader_logged_it()
     let mut cfg = leader.0.cfg.clone();
     cfg.node.id = "late".into();
     cfg.node.data_dir = dir.path().join("late");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     let late = Node::join(cfg.clone(), &authorize(&cfg, &followers[0]))
         .await
         .unwrap();

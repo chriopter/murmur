@@ -827,7 +827,7 @@ mod tests {
     async fn a_refused_probe_leaves_liveness_to_the_regular_scan() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::from_toml(include_str!("../../murmur.example.toml")).unwrap();
-        cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.node.listen = crate::test_listen();
         cfg.node.data_dir = dir.path().into();
         let node = Node::found(cfg).await.unwrap();
         // Bound and dropped: connections to it are refused.

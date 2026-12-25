@@ -10,7 +10,7 @@ fn db(path: &std::path::Path) -> rusqlite::Connection {
 async fn founded(dir: &std::path::Path) -> Config {
     let mut cfg = test_config("[tables.t]\ntype='stray'\n");
     cfg.node.data_dir = dir.join("n");
-    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.listen = crate::test_listen();
     cfg.cluster.seeds.clear();
     let node = Node::found(cfg.clone()).await.unwrap();
     timeout(Duration::from_secs(10), async {
