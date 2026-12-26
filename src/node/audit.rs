@@ -12,8 +12,8 @@ const TRIES: u32 = 3;
 
 pub(super) struct Audit {
     began: Instant,
-    after: i64,
-    through: i64,
+    after: Cursor,
+    through: Cursor,
     checked: u64,
     queued: u64,
     failed: u32,
@@ -30,10 +30,10 @@ type Offers = Vec<(i64, (String, Option<i64>))>;
 impl Audit {
     pub async fn start(node: &Node) -> Result<Self> {
         node.index_standalone_rows().await?;
-        let through = node.with_target(|t| t.last_slot()).await?;
+        let through = node.with_target(|t| t.last()).await?;
         Ok(Self {
             began: Instant::now(),
-            after: 0,
+            after: Cursor::default(),
             through,
             checked: 0,
             queued: 0,
@@ -67,7 +67,7 @@ impl Audit {
                         );
                         return true;
                     };
-                    self.after = last;
+                    self.after.pass(last);
                 }
                 Err(e) => {
                     tracing::debug!(%e, "a page of the full repair sweep is tried again");
@@ -96,7 +96,7 @@ impl Drop for Audit {
 }
 
 impl Node {
-    async fn audit_page(&self, after: i64, through: i64, last_try: bool) -> Result<Page> {
+    async fn audit_page(&self, after: Cursor, through: Cursor, last_try: bool) -> Result<Page> {
         let node = self.clone();
         let (last, checked, mut queue, offers) = tokio::task::spawn_blocking(move || {
             let rows =
@@ -235,31 +235,54 @@ mod tests {
     async fn a_full_sweep_writes_nothing_for_rows_their_holders_have_and_refills_what_one_lost() {
         let (_dir, nodes) = mesh().await;
         fill(&nodes).await;
-        let db = nodes[0].connection().unwrap();
+        // Those of `stray.db` itself, and those of `yo.db`, which counts its own.
+        let db = attached(&nodes[0].0.cfg.node.data_dir).unwrap();
         db.execute_batch(
             "CREATE TABLE stray.queued(slot INTEGER);
             CREATE TRIGGER stray.note_queued AFTER INSERT ON spread BEGIN INSERT INTO queued VALUES(NEW.slot); END;",
         )
         .unwrap();
+        let of_yo = || {
+            let target = nodes[0].0.target.lock().unwrap();
+            target.yo_store().map_or(0, |yo| yo.queued())
+        };
+        let before = of_yo();
+        let queued = || {
+            let sql = "SELECT count(*) FROM stray.queued";
+            db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap() as u64 + of_yo() - before
+        };
         sleep(EVERY * 2 + Duration::from_secs(4)).await;
-        assert_eq!(count(&nodes[0], "SELECT count(*) FROM stray.queued"), 0);
+        assert_eq!(queued(), 0);
         // A holder loses rows, a delete and a file without knowing it.
-        let lost = nodes[1].connection().unwrap();
-        lost.execute_batch(
-            "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;
-            CREATE TEMP TABLE lost AS SELECT id FROM stray.mail
-                WHERE id='file' OR CAST(substr(id,5) AS INTEGER) BETWEEN 100 AND 299;
-            DELETE FROM stray.records
-                WHERE deleted IS NOT NULL OR id IN (SELECT 'mail'||char(0)||id FROM temp.lost);
-            DELETE FROM stray.mail WHERE id IN temp.lost;
-            COMMIT;",
-        )
-        .unwrap();
+        let lost: Vec<String> = (100..300)
+            .chain(600..620)
+            .map(|i| format!("mail\0row-{i}"))
+            .chain(["mail\0file".into()])
+            .collect();
+        nodes[1].with_target(move |t| lose(t, &lost)).await.unwrap();
         assert_eq!((count(&nodes[1], LIVE), count(&nodes[1], GONE)), (400, 0));
         until(EVERY * 3, "a lost copy did not come back", || {
             (count(&nodes[1], LIVE), count(&nodes[1], GONE)) == (601, 20)
         })
         .await;
+        // The holder fetches what it lacks while it is asked; only a file cannot be had so, and waits.
+        let before = queued();
+        assert!(before >= 1);
+        // The count itself sees a row that is queued, in the store this node has it in.
+        nodes[0]
+            .with_target(|t| {
+                let mut at = Cursor::default();
+                loop {
+                    let page = t.batch(at, 64, None)?;
+                    if let Some((slot, _)) = page.iter().find(|(_, r)| r.row.id == "mail\0row-0") {
+                        return t.queue_slots(&[*slot]);
+                    }
+                    at.pass(page.last().expect("row-0 is not here").0);
+                }
+            })
+            .await
+            .unwrap();
+        assert!(queued() > before, "not counted");
         for node in nodes {
             node.stop().await.unwrap();
         }
@@ -271,27 +294,23 @@ mod tests {
         fill(&nodes).await;
         // The third node holds copies that are not its own, and does not know it: nothing is queued for them.
         let rows = nodes[0]
-            .with_target(|t| t.batch(0, 64, None))
+            .with_target(|t| {
+                // A page is of one store.
+                let (mut at, mut rows) = (Cursor::default(), Vec::new());
+                while rows.len() < 64 {
+                    let page = t.batch(at, 64 - rows.len(), None)?;
+                    at.pass(page.last().expect("too few rows").0);
+                    rows.extend(page.into_iter().map(|(_, r)| r));
+                }
+                Ok(rows)
+            })
             .await
             .unwrap();
         let held = rows.len() as u32;
-        let rows = rows.into_iter().map(|(_, r)| r).collect::<Vec<_>>();
         // One of the holders lacks these rows, and cannot take them for now. By id: its slots may be other rows'.
-        let ids = rows
-            .iter()
-            .map(|r| format!("'{}'", r.row.id.replace('\0', "'||char(0)||'")))
-            .collect::<Vec<_>>()
-            .join(",");
-        let holder = nodes[1].connection().unwrap();
-        holder
-            .execute_batch(&format!(
-                "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;
-                CREATE TRIGGER stray.full_disk BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'full'); END;
-                DELETE FROM stray.mail WHERE 'mail'||char(0)||id IN ({ids});
-                DELETE FROM stray.records WHERE id IN ({ids});
-                COMMIT;"
-            ))
-            .unwrap();
+        let ids: Vec<String> = rows.iter().map(|r| r.row.id.clone()).collect();
+        refuse(&nodes[1], Some(|_, new| new));
+        nodes[1].with_target(move |t| lose(t, &ids)).await.unwrap();
         assert_eq!(count(&nodes[1], LIVE), 601 - held);
         nodes[2].merge_batch(rows).await.unwrap();
         nodes[2]
@@ -304,9 +323,7 @@ mod tests {
             held,
             "a copy went while a holder lacks it"
         );
-        holder
-            .execute_batch("DROP TRIGGER stray.full_disk")
-            .unwrap();
+        refuse(&nodes[1], None);
         until(EVERY * 4, "the surplus copies stay", || {
             let rest = count(&nodes[2], "SELECT count(*) FROM stray.records");
             // Never fewer than two copies of a row: what is gone here is there.

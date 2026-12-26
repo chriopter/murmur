@@ -1,6 +1,11 @@
 use crate::limit::Limit;
 use crate::relation::{Relation, literal};
-use crate::{Result, Row, Value, err, value::Bound};
+use crate::{
+    Result, Row, Value,
+    append::{self, Store},
+    err,
+    value::Bound,
+};
 use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,12 +32,14 @@ pub(crate) struct Readers {
     longest: Duration,
     idle: Mutex<Vec<Connection>>,
     points: thread_local::ThreadLocal<Connection>,
+    /// `yo.db`, whose rows are read with those of `stray.db` as one table.
+    yo: Option<Store>,
 }
 
 impl Readers {
     /// `queries`: how many are answered at once, how many long answers are on their way at once, and how many idle
     /// connections stay open.
-    pub fn new(path: PathBuf, queries: usize) -> Self {
+    pub fn new(path: PathBuf, queries: usize, yo: Option<Store>) -> Self {
         Self {
             path,
             keep: queries,
@@ -42,16 +49,73 @@ impl Readers {
             longest: LONGEST,
             idle: Mutex::default(),
             points: Default::default(),
+            yo,
         }
     }
 
     fn open(&self) -> Result<Connection> {
         use rusqlite::OpenFlags;
-        Connection::open_with_flags(
+        let db = Connection::open_with_flags(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(err)
+        .map_err(err)?;
+        self.attach(&db)?;
+        Ok(db)
+    }
+    /// The rows of both stores as one table in `db`, if there is `yo.db`.
+    pub fn attach(&self, db: &Connection) -> Result<()> {
+        self.yo
+            .as_ref()
+            .map_or(Ok(()), |yo| yo.attach(db, &self.path))
+    }
+    #[cfg(test)]
+    pub fn attach_all(&self, db: &Connection) -> Result<()> {
+        match self.yo.as_ref().filter(|_| append::raw::on()) {
+            Some(yo) => append::raw::attach_all(db, yo, &self.path),
+            None => Ok(()),
+        }
+    }
+    /// Whether the table is read from both stores.
+    pub fn both(&self, table: &str) -> bool {
+        self.yo.is_some() && table == append::table_name()
+    }
+    /// Whether `yo.db` knows the row to be deleted.
+    pub fn gone(&self, id: &str) -> bool {
+        let yo = self.yo.as_ref();
+        yo.zip(append::own(id)).is_some_and(|(yo, id)| yo.gone(id))
+    }
+    pub fn yo_state(&self) -> Option<append::YoState> {
+        self.yo.as_ref()?.state()
+    }
+    pub fn deleted_ids(&self, ids: &[String]) -> Result<Vec<String>> {
+        // All of these first: a deletion goes from `yo.db` to `stray.db` only.
+        let ours: Vec<bool> = ids.iter().map(|id| self.gone(id)).collect();
+        let mut deleted = self.snapshot(|db| deleted_ids(db, ids))?;
+        let known: std::collections::BTreeSet<_> = deleted.iter().cloned().collect();
+        let ours = ids
+            .iter()
+            .zip(ours)
+            .filter(|(id, gone)| *gone && !known.contains(*id));
+        deleted.extend(ours.map(|(id, _)| id.clone()));
+        Ok(deleted)
+    }
+    /// One state for all statements until `end`; of `yo.db` too.
+    fn begin(&self, db: &Connection) -> Result<()> {
+        let hold = if self.yo.is_some() {
+            "BEGIN; SELECT yo_hold()"
+        } else {
+            "BEGIN"
+        };
+        db.execute_batch(hold).map_err(err)
+    }
+    fn end(&self, db: &Connection) -> Result<()> {
+        let let_go = if self.yo.is_some() {
+            "SELECT yo_let_go(); COMMIT"
+        } else {
+            "COMMIT"
+        };
+        db.execute_batch(let_go).map_err(err)
     }
 
     pub fn point(&self) -> Result<&Connection> {
@@ -59,12 +123,13 @@ impl Readers {
     }
 
     pub fn snapshot<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let mut db = self.take()?;
-        let result = {
-            let tx = db.transaction().map_err(err)?;
-            read(&tx)
-        };
-        self.give_back(db);
+        let db = self.take()?;
+        self.begin(&db)?;
+        let result = read(&db);
+        // One that cannot end its transaction is closed.
+        if self.end(&db).is_ok() {
+            self.give_back(db);
+        }
         result
     }
 
@@ -105,7 +170,7 @@ impl Readers {
                     Some(open) => open,
                     None => {
                         let db = readers.take()?;
-                        db.execute_batch("BEGIN").map_err(err)?;
+                        readers.begin(&db)?;
                         Snapshot {
                             db,
                             since: Instant::now(),
@@ -121,7 +186,7 @@ impl Readers {
                 if open.rest.is_some() {
                     return Ok((batches, Some(open)));
                 }
-                open.db.execute_batch("COMMIT").map_err(err)?;
+                readers.end(&open.db)?;
                 readers.give_back(open.db);
                 Ok((batches, None))
             });
@@ -222,19 +287,21 @@ impl Query {
     fn sql(&self, relation: &Relation, more: &str) -> String {
         // Where the predicate names the table again (`id=(SELECT min(id) FROM ..)`), it has to miss them as well: a
         // member asking may be of a version that knows of none. Not materialized: each look keeps the table's indexes.
-        let (again, live) = if self.collected {
+        let (again, from, live) = if self.collected {
             let (table, live) = (&relation.table, relation.live(&self.table));
             (
                 format!(
                     "WITH {table} AS NOT MATERIALIZED (SELECT * FROM main.{table} WHERE {live}) "
                 ),
+                "main.",
                 format!(" AND {live}"),
             )
         } else {
+            // Not `main.`: the rows of both stores, where the connection has them (`Readers::attach`).
             Default::default()
         };
         format!(
-            "{again}SELECT {}||char(0)||id,{}{more} FROM main.{} WHERE ({}){live} ORDER BY {}, id LIMIT ? OFFSET ?",
+            "{again}SELECT {}||char(0)||id,{}{more} FROM {from}{} WHERE ({}){live} ORDER BY {}, id LIMIT ? OFFSET ?",
             literal(&self.table),
             relation.payload(),
             relation.table,
@@ -515,7 +582,7 @@ mod answer_tests {
             take: 1000,
             collected: false,
         };
-        (dir, db, Readers::new(path, queries), query)
+        (dir, db, Readers::new(path, queries, None), query)
     }
     // Whether some reader still needs what the WAL holds.
     fn pinned(db: &Connection) -> bool {
@@ -900,7 +967,7 @@ mod answer_tests {
                 db.execute("INSERT INTO mail(id,value) VALUES(?,?)", (id, value))
                     .unwrap();
             }
-            let readers = Arc::new(Readers::new(path, 2));
+            let readers = Arc::new(Readers::new(path, 2, None));
             for order in [
                 "1",
                 "1 DESC",

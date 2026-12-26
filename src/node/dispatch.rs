@@ -3,7 +3,6 @@
 //! placement and sizes; a slow peer never owns a waiting payload or a waiting task.
 use super::*;
 use rusqlite::params;
-use std::sync::atomic::Ordering::Relaxed;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Placement {
@@ -33,8 +32,8 @@ struct Planner {
     reader: Target,
     peers: BTreeSet<u64>,
     busy: BTreeMap<u64, usize>,
-    scan: Option<i64>,
-    tail: i64,
+    scan: Option<Cursor>,
+    tail: Cursor,
 }
 type Completed = (i64, Record, (Vec<u64>, Vec<u64>), bool);
 struct Step {
@@ -62,13 +61,17 @@ impl Planner {
             reader,
             peers: Default::default(),
             busy: Default::default(),
-            scan: Some(0),
-            tail: 0,
+            scan: Some(Cursor::default()),
+            tail: Cursor::default(),
         })
     }
     fn restart_from_dirty(&mut self, lane: Lane) {
-        let first = self.reader.dirty[lane as usize].swap(i64::MAX, Relaxed);
-        self.scan = Some(self.scan.unwrap_or(self.tail).min(first - 1));
+        let first = self.reader.take_dirty(lane);
+        let from = self.scan.unwrap_or(self.tail);
+        self.scan = Some(Cursor {
+            old: from.old.min(first.old),
+            yo: from.yo.min(first.yo),
+        });
     }
     fn stage(
         &mut self,
@@ -272,10 +275,13 @@ impl Planner {
         }
         if let Some(cursor) = self.scan {
             let (rows, more) = self.reader.batch_page(cursor, PARITY_PAGE, Some(lane))?;
-            self.scan = rows.last().filter(|_| more).map(|r| r.0);
-            if let Some(last) = rows.last() {
-                self.tail = self.tail.max(last.0);
+            let mut at = cursor;
+            if let Some((last, _)) = rows.last() {
+                at.pass(*last);
+                self.tail.old = self.tail.old.max(at.old);
+                self.tail.yo = self.tail.yo.max(at.yo);
             }
+            self.scan = (more && !rows.is_empty()).then_some(at);
             self.stage(node, rows, &live, &roster)?;
         }
         // Match receipts to the exact queue version and placement before dropping
@@ -840,6 +846,14 @@ mod tests {
         }
     }
 
+    fn count_seed(n: &Node, seed: u64) -> u32 {
+        // Compared whole: LIKE and GLOB stop at the NUL between table and id.
+        let from = format!("mail\0seed-{seed:06}-");
+        let end = format!("{from}\u{10ffff}");
+        let sql = "SELECT count(*) FROM stray.records WHERE id>=? AND id<?";
+        let db = n.connection().unwrap();
+        db.query_row(sql, [from, end], |r| r.get(0)).unwrap()
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn seeded_home_flaps_recover_acknowledged_versions() {
         home_flaps(Duration::ZERO).await;
@@ -875,9 +889,7 @@ mod tests {
             let mut expected = BTreeMap::new();
             // The destination actually refuses writes during the flap, including
             // offers from other holders that haven't observed our eviction.
-            let blocked = nodes[home_index].connection().unwrap();
-            blocked.execute_batch("CREATE TRIGGER stray.flap_ins BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'flap'); END;
-                CREATE TRIGGER stray.flap_upd BEFORE UPDATE ON records BEGIN SELECT RAISE(ABORT,'flap'); END;").unwrap();
+            refuse(&nodes[home_index], Some(|_, _| true));
             for i in 0..8 {
                 if next() % 3 != 0 {
                     nodes[0].0.links.seen.lock().unwrap().leave(home);
@@ -923,9 +935,13 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
             }
-            blocked
-                .execute_batch("DROP TRIGGER stray.flap_ins; DROP TRIGGER stray.flap_upd")
-                .unwrap();
+            // It did refuse them, also after its own restart.
+            assert_eq!(
+                count_seed(&nodes[home_index], seed),
+                0,
+                "seed {seed}: the home stored something meanwhile"
+            );
+            refuse(&nodes[home_index], None);
             {
                 let mut seen = nodes[0].0.links.seen.lock().unwrap();
                 seen.peers.remove(&home);

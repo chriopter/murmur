@@ -13,7 +13,7 @@ prost = "0.14"
 # At least 0.10.2, which polls a stopped replication's stream_append until it ends (mesh.rs bounds that end). The
 # lock holds the release; Dependabot offers later ones, CI tests them.
 openraft = {version="0.10.2", default-features=false, features=["serde","tokio-rt"]}
-rusqlite = {version="0.44",features=["bundled","hooks","backup","serialize","session"]}
+rusqlite = {version="0.44",features=["bundled","hooks","backup","serialize","session","vtab","functions"]}
 serde = {version="1",features=["derive"]}
 postcard = {version="1", default-features=false, features=["alloc"]}
 serde_json = "1"
@@ -40,6 +40,7 @@ libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
+rustix = { version = "1", features = ["mount", "system", "fs"] }
 h2 = "0.4"
 http-body = "1"
 http-body-util = "0.1"

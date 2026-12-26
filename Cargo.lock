@@ -893,6 +893,7 @@ dependencies = [
  "prost",
  "rcgen",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

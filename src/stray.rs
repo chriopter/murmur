@@ -111,7 +111,7 @@ pub(crate) fn now() -> i64 {
 /// Test only: seconds the wall clock of every node in this process is set forward (negative: back).
 #[cfg(test)]
 pub(crate) static CLOCK_SET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum CopyAck {
     Released,
     Stored,
@@ -158,7 +158,7 @@ const RETURN_MAX: i64 = 12 * 60 * 60;
 pub(crate) const MAY_RETURN: i64 = 23 * 60 * 60;
 const REMOVAL_HOLD: i64 = 48 * 60 * 60;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lane {
     Repair = 0,
     Fresh = 1,
@@ -176,6 +176,11 @@ pub(crate) struct ParityCompletion {
 
 pub(crate) const FOREGROUND_BATCH: usize = 512;
 
+#[path = "both.rs"]
+mod both;
+use both::Both;
+pub(crate) use both::{Cursor, owed, record};
+
 /// Where a row belongs and what is noted about its copies, without its payload (`placements`).
 pub(crate) struct Placed {
     pub slot: i64,
@@ -185,6 +190,52 @@ pub(crate) struct Placed {
     /// Holders still owed the row.
     pub due: Vec<u64>,
     pub lane: Option<Lane>,
+}
+
+/// What tests ask of the `Target` of a data dir, whichever store has the row. By dir: it stays over a restart.
+#[cfg(test)]
+pub(crate) mod testing {
+    /// Whether tests set a node up as Oy does (`node::as_oy`): deletes are collected, the indexes of its schema, its
+    /// ids and sizes, two copies in two zones. `MURM_TEST_PLAIN`: without all that.
+    pub fn as_oy() -> bool {
+        std::env::var("MURM_TEST_PLAIN").is_err()
+    }
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    /// Whether a record is refused as by a failing disk; with true where it would be new, else where it would end a row.
+    pub type Refuses = Arc<dyn Fn(&Record, bool) -> bool + Send + Sync>;
+    pub static REFUSES: Mutex<BTreeMap<PathBuf, Refuses>> = Mutex::new(BTreeMap::new());
+    /// When, where (below the dir that is traced), to which id, and what.
+    pub type Step = (Instant, String, String, String);
+    pub static TRACES: Mutex<BTreeMap<PathBuf, Vec<Step>>> = Mutex::new(BTreeMap::new());
+    /// By the path of `stray.db`: how much of its WAL is on the disk for certain, and how many rows were changed before.
+    static SYNCED: Mutex<BTreeMap<String, (u64, Option<u64>)>> = Mutex::new(BTreeMap::new());
+    pub fn note_synced(db: &Connection, each: bool) {
+        let path = db.path().unwrap().to_owned();
+        let changed = |db: &Connection| -> u64 {
+            db.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))
+                .unwrap() as u64
+        };
+        let mut all = SYNCED.lock().unwrap();
+        let (safe, before) = all.entry(path.clone()).or_default();
+        if !each && before.is_some_and(|before| changed(db) != before) {
+            *safe = fs::metadata(format!("{path}-wal")).map_or(0, |m| m.len());
+        }
+        // Only what changes from here to the end of it.
+        *before = each.then(|| changed(db));
+    }
+    /// What a power cut leaves of the WAL of `stray.db` at worst.
+    pub fn safe(path: &std::path::Path) -> u64 {
+        let all = SYNCED.lock().unwrap();
+        all.get(path.to_str().unwrap()).map_or(0, |s| s.0)
+    }
+    pub fn trace(at: &std::path::Path, id: &str, what: impl FnOnce() -> String) {
+        let mut traces = TRACES.lock().unwrap();
+        if let Some((root, steps)) = traces.iter_mut().find(|(root, _)| at.starts_with(root)) {
+            let at = at.strip_prefix(root).unwrap().display().to_string();
+            steps.push((Instant::now(), at, id.into(), what()));
+        }
+    }
 }
 
 pub(crate) struct Target {
@@ -201,6 +252,12 @@ pub(crate) struct Target {
     dir: PathBuf,
     events: Events,
     collected: std::cell::RefCell<Collected>,
+    /// The rows of the table that lies in `yo.db` (`open_yo`).
+    yo: Option<Both>,
+    /// Which deletions there may go (`expire_more`).
+    yo_expires: Option<i64>,
+    /// Rows only come from there: no event says so.
+    quiet: std::cell::Cell<bool>,
 }
 /// This many deleted rows are taken out at once, before their time: until then every read of the application steps over
 /// them, and the writer waits while they leave (looked at after each batch, so a batch more may lie there). A commit for
@@ -415,6 +472,9 @@ impl Target {
             tables: std::sync::Arc::new(tables),
             events,
             collected: Default::default(),
+            yo: None,
+            yo_expires: None,
+            quiet: false.into(),
         })
     }
     // Bind round-27 names against this node's saved membership before a restart
@@ -476,6 +536,12 @@ impl Target {
             tables: self.tables.clone(),
             events: self.events.clone(),
             collected: Default::default(),
+            yo: match self.yo_store() {
+                Some(store) => Some(Both::new(store.clone())?),
+                None => None,
+            },
+            yo_expires: None,
+            quiet: false.into(),
         })
     }
     /// How a query's workspace creates each stray table (`query::Workspace`).
@@ -498,7 +564,7 @@ impl Target {
             .collect::<rusqlite::Result<_>>()
             .map_err(err)
     }
-    pub fn node_addresses(&self, id: &str) -> Result<Option<Vec<String>>> {
+    fn node_addresses_old(&self, id: &str) -> Result<Option<Vec<String>>> {
         let binding = self
             .db
             .prepare_cached("SELECT slot,addr,has_nodes FROM records WHERE id=?")
@@ -537,7 +603,7 @@ impl Target {
         snapshot.commit().map_err(err)?;
         Ok(rows)
     }
-    pub fn lookup(&self, id: &str) -> Result<Option<Record>> {
+    fn lookup_old(&self, id: &str) -> Result<Option<Record>> {
         let mut stmt = self
             .db
             .prepare_cached(
@@ -626,16 +692,7 @@ impl Target {
         tx.commit().map_err(err)?;
         Ok(last)
     }
-    pub fn batch(
-        &self,
-        after_slot: i64,
-        limit: usize,
-        lane: Option<Lane>,
-    ) -> Result<Vec<(i64, Record)>> {
-        self.batch_page(after_slot, limit, lane)
-            .map(|(rows, _)| rows)
-    }
-    pub fn batch_page(
+    fn batch_page_old(
         &self,
         after_slot: i64,
         limit: usize,
@@ -666,7 +723,7 @@ impl Target {
         Ok((out, more))
     }
     /// A page of rows for the full repair sweep: no payload is read.
-    pub fn placements(&self, after: i64, through: i64, limit: usize) -> Result<Vec<Placed>> {
+    fn placements_old(&self, after: i64, through: i64, limit: usize) -> Result<Vec<Placed>> {
         let mut q = self
             .db
             .prepare_cached(
@@ -721,7 +778,7 @@ impl Target {
         Ok(out)
     }
     /// Queues these rows for a parity check with all their holders. One that is gone meanwhile is left out.
-    pub fn queue_slots(&mut self, slots: &[i64]) -> Result<()> {
+    fn queue_slots_old(&self, slots: &[i64]) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
         for slot in slots {
             tx.prepare_cached(
@@ -750,7 +807,7 @@ impl Target {
     }
     /// Rows waiting for a parity check or copy (`spread`).
     #[cfg(test)]
-    pub fn spread_len(&self) -> Result<u64> {
+    fn spread_len_old(&self) -> Result<u64> {
         self.db
             .query_row("SELECT count(*) FROM spread", [], |r| r.get::<_, i64>(0))
             .map(|n| n as u64)
@@ -857,7 +914,7 @@ impl Target {
             .query_row([], |r| r.get(0))
             .map_err(err)
     }
-    pub fn queue_repair(
+    fn queue_repair_old(
         &mut self,
         peer: Option<u64>,
         after: i64,
@@ -938,7 +995,7 @@ impl Target {
         }
         let last = slots.last().copied();
         if let Some(slot) = last {
-            tx.execute("UPDATE __murm_sweep SET slot=?", [slot])
+            tx.execute("UPDATE __murm_sweep SET slot=? WHERE id=1", [slot])
                 .map_err(err)?;
         }
         tx.commit().map_err(err)?;
@@ -980,7 +1037,7 @@ impl Target {
     // Level-triggered, including after restart: a return notification is only
     // a hint. Seek once per waiting peer, not once per offline record. Transfer
     // a bounded page to durable repair before consuming its home obligations.
-    pub fn wake_homes(&self, ready: impl Fn(u64) -> bool, limit: usize) -> Result<usize> {
+    fn wake_homes_old(&self, ready: impl Fn(u64) -> bool, limit: usize) -> Result<usize> {
         let mut peer: Option<i64> = self
             .db
             .prepare_cached("SELECT min(peer) FROM __murm_home_due")
@@ -1024,7 +1081,7 @@ impl Target {
         }
         Ok(0)
     }
-    pub fn clear_copy_work(&self) -> Result<()> {
+    fn clear_copy_work_old(&self) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
         tx.execute("DELETE FROM __murm_home_due", []).map_err(err)?;
         tx.prepare_cached("DELETE FROM spread")
@@ -1037,7 +1094,7 @@ impl Target {
             .map_err(err)?;
         tx.commit().map_err(err)
     }
-    pub fn pending_slots(&self, slots: &[i64], lane: Lane) -> Result<Vec<(i64, Record)>> {
+    fn pending_slots_old(&self, slots: &[i64], lane: Lane) -> Result<Vec<(i64, Record)>> {
         let mut q=self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written,has_nodes,known_holders FROM spread JOIN records USING(slot) WHERE spread.slot=? AND lane=?").map_err(err)?;
         let mut rows = Vec::new();
         for &slot in slots {
@@ -1048,7 +1105,7 @@ impl Target {
         }
         Ok(rows)
     }
-    pub fn complete_parity(
+    fn complete_parity_old(
         &self,
         lane: Lane,
         records: impl Iterator<Item = ParityCompletion>,
@@ -1105,7 +1162,7 @@ impl Target {
         }
         Ok(())
     }
-    pub fn copy_status(&self, id: &str, deleted: Option<i64>) -> Result<Option<CopyAck>> {
+    fn copy_status_old(&self, id: &str, deleted: Option<i64>) -> Result<Option<CopyAck>> {
         let stored = self
             .db
             .prepare_cached("SELECT 1 FROM records WHERE id=?1 AND (?2 IS NULL OR deleted>=?2)")
@@ -1135,6 +1192,15 @@ impl Target {
             .query_row([id], |r| r.get(0))
             .map_err(err)
     }
+    /// Probe: whether each commit here is on the disk when it returns (`append::Stray`).
+    pub fn synced(&self, each: bool) -> Result<()> {
+        self.db
+            .pragma_update(None, "synchronous", if each { "FULL" } else { "NORMAL" })
+            .map_err(err)?;
+        #[cfg(test)]
+        testing::note_synced(&self.db, each);
+        Ok(())
+    }
     pub fn write_batch(&self, batch: Vec<Write>) {
         self.write_available(batch, || None)
     }
@@ -1143,16 +1209,8 @@ impl Target {
         self.write_available(batch, next);
     }
 
-    fn write_available(&self, mut batch: Vec<Write>, mut next: impl FnMut() -> Option<Write>) {
-        if self.draining {
-            for write in batch {
-                let _ = write.reply.send(Err(crate::not_connected(
-                    "member is handing off its copies",
-                )));
-            }
-            return;
-        }
-
+    /// `write_available` for the rows of `stray.db`.
+    fn write_old(&self, mut batch: Vec<Write>, mut next: impl FnMut() -> Option<Write>) {
         let _subscriptions = self.events.writing();
         let mut results = Vec::with_capacity(batch.len());
         let moves_files = batch.iter().any(|w| w.record.path.is_some());
@@ -1239,6 +1297,8 @@ impl Target {
                     self.publish_merge(ack, effects)
                 }),
             };
+            #[cfg(test)]
+            self.trace_write("stray.db", &write, &result);
             let _ = write.reply.send(result);
         }
     }
@@ -1298,7 +1358,7 @@ impl Target {
         if let Some(mut path) = effects.inserted_blob {
             path.disable_cleanup(true);
         }
-        if let Some(event) = effects.event {
+        if let Some(event) = effects.event.filter(|_| !self.quiet.get()) {
             self.events.send(event);
         }
         if let Some(slot) = effects.unlink {
@@ -1351,17 +1411,65 @@ impl Target {
         Ok(changes != 0)
     }
 
+    /// Called by each commit, of either store.
     #[cfg(test)]
     pub(crate) fn set_commit_hook<F>(&mut self, hook: Option<F>)
     where
         F: FnMut() -> bool + Send + 'static,
     {
-        self.db.commit_hook(hook).unwrap();
+        let hook = hook.map(|hook| std::sync::Arc::new(std::sync::Mutex::new(hook)));
+        let one = |hook: &std::sync::Arc<std::sync::Mutex<F>>| {
+            let hook = hook.clone();
+            move || (hook.lock().unwrap())()
+        };
+        self.db.commit_hook(hook.as_ref().map(one)).unwrap();
+        if let Some(yo) = self.yo_store() {
+            yo.set_commit_hook(hook.as_ref().map(one));
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn clear_commit_hook(&mut self) {
-        self.db.commit_hook(None::<fn() -> bool>).unwrap();
+        self.set_commit_hook(None::<fn() -> bool>);
+    }
+    /// From now on what `refuses` says is not stored (`testing::Refuses`).
+    #[cfg(test)]
+    pub(crate) fn refuse(&self, refuses: Option<testing::Refuses>) {
+        let mut all = testing::REFUSES.lock().unwrap();
+        match refuses {
+            Some(f) => drop(all.insert(self.dir.clone(), f)),
+            None => drop(all.remove(&self.dir)),
+        }
+    }
+    #[cfg(test)]
+    fn refused(&self, r: &Record, new: bool) -> Result<()> {
+        let refuses = testing::REFUSES.lock().unwrap().get(&self.dir).cloned();
+        match refuses {
+            Some(f) if f(r, new) => Err(err("disk I/O error")),
+            _ => Ok(()),
+        }
+    }
+    /// As if this node had released it some time ago.
+    #[cfg(test)]
+    pub(crate) fn note_released(&self, id: &str) {
+        self.db
+            .execute("INSERT INTO __murm_released VALUES(?)", [id])
+            .unwrap();
+    }
+    #[cfg(test)]
+    fn trace_write(&self, store: &str, write: &Write, answer: &Result<CopyAck>) {
+        let r = &write.record;
+        testing::trace(&self.dir, &r.row.id, || {
+            let kind = r
+                .deleted
+                .map_or("row".into(), |at| format!("deletion of {at}"));
+            let homes = (r.has_nodes).then(|| [vec![r.addr.clone()], r.aliases.clone()].concat());
+            let owed = &write.dependencies;
+            format!(
+                "{store}: {kind} for {homes:?}, parity {}, owed {owed:?}: {answer:?}",
+                write.parity
+            )
+        });
     }
 
     fn merge(
@@ -1374,6 +1482,7 @@ impl Target {
         if r.row.blob.is_some() {
             return Err(err("inline files are unsupported"));
         }
+        self.not_of_yo(&r.row.id)?;
         let named = named(&self.tables, &r.row.id);
         if let Some(unchecked) = compact {
             let (table, key, relation) = named.unwrap();
@@ -1459,6 +1568,8 @@ impl Target {
                 return Err(conflict("row ID belongs to another address"));
             }
             if let Some(at) = r.deleted {
+                #[cfg(test)]
+                self.refused(r, false)?;
                 if deleted.is_none()
                     && let Some((table, key, relation)) = named
                 {
@@ -1487,6 +1598,8 @@ impl Target {
             }
             slot
         } else {
+            #[cfg(test)]
+            self.refused(r, true)?;
             tx.prepare_cached(
                 "INSERT INTO records(id,addr,value,blob,deleted,written,digest,has_nodes) VALUES (?,?,?,?,?,?,?,?)").map_err(err)?.execute(
                 params![
@@ -1577,36 +1690,27 @@ impl Target {
         self.discard_version(id, deleted, release, None)
     }
     pub fn discard_after_copy(&mut self, slot: i64, lane: Lane, record: &Record) -> Result<()> {
-        let known = record
-            .known_holders
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(err)?;
         self.discard_version(
             &record.row.id,
             record.deleted,
             false,
-            Some((slot, lane, known)),
+            Some((slot, lane, record.known_holders.clone())),
         )
     }
-    fn discard_version(
-        &mut self,
+    fn discard_old(
+        &self,
         id: &str,
         deleted: Option<i64>,
         release: bool,
-        expected: Option<(i64, Lane, Option<String>)>,
+        expected: Option<(i64, Lane, Option<Vec<u64>>)>,
     ) -> Result<()> {
-        // While this node hands over, its application's release is noted first, whatever holds the copy back: the
-        // handover counts it (a row every member released is done everywhere).
-        if release && self.draining {
-            self.db
-                .execute(
-                    "INSERT OR IGNORE INTO __murm_release_wanted VALUES(?)",
-                    [id],
-                )
-                .map_err(err)?;
-        }
+        let expected = match expected {
+            Some((slot, lane, known)) => {
+                let known = known.as_ref().map(serde_json::to_string).transpose();
+                Some((slot, lane, known.map_err(err)?))
+            }
+            None => None,
+        };
         let tx = self.db.unchecked_transaction().map_err(err)?;
         if let Some((slot,lane,known)) = expected
             && !tx.prepare_cached("SELECT 1 FROM spread JOIN records USING(slot) WHERE slot=? AND lane=? AND known_holders IS ? AND id=? AND deleted IS ?").map_err(err)?.exists(params![slot,lane as i64,known,id,deleted]).map_err(err)? {
@@ -1671,7 +1775,7 @@ impl Target {
             .map_err(err)
     }
     /// Done up to `slot`, except the rows at `left`, which no member keeps yet.
-    pub fn set_handover(&self, slot: i64, failed: u64, left: &[i64]) -> Result<()> {
+    fn set_handover_old(&self, slot: i64, failed: u64, left: &[i64]) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
         tx.execute(
             "REPLACE INTO __murm_handover VALUES(1,?,?)",
@@ -1700,7 +1804,7 @@ impl Target {
             .map_err(err)
     }
     /// The rows (tombstones too) a leave has still to hand over.
-    pub fn left_to_drain(&self) -> Result<u64> {
+    fn left_to_drain_old(&self) -> Result<u64> {
         self.db
             .query_row(
                 "SELECT count(*) FROM records WHERE slot>coalesce((SELECT slot FROM __murm_leave WHERE id=1),0)",
@@ -1710,21 +1814,21 @@ impl Target {
             .map(|n| n as u64)
             .map_err(err)
     }
-    pub fn set_leave(&self, slot: i64) -> Result<()> {
+    fn set_leave_old(&self, slot: i64) -> Result<()> {
         self.db
             .execute("REPLACE INTO __murm_leave VALUES(1,?)", [slot])
             .map_err(err)?;
         Ok(())
     }
     /// What a leave handed over no longer counts: this node was removed.
-    pub fn clear_leave(&self) -> Result<()> {
+    fn clear_leave_old(&self) -> Result<()> {
         self.db
             .execute("DELETE FROM __murm_leave", [])
             .map_err(err)?;
         Ok(())
     }
     /// Nothing handed over beyond `slot`, nothing left over: a new start.
-    pub fn reset_handover(&self, slot: i64) -> Result<()> {
+    fn reset_handover_old(&self, slot: i64) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
         tx.execute("REPLACE INTO __murm_handover VALUES(1,?,0)", [slot])
             .map_err(err)?;
@@ -1734,7 +1838,7 @@ impl Target {
         tx.commit().map_err(err)
     }
     /// Rows left over before that a member keeps now, or refused for good (counted in `failed`).
-    pub fn handed(&self, slots: &[i64], failed: u64) -> Result<()> {
+    fn handed_old(&self, slots: &[i64], failed: u64) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
         tx.execute("UPDATE __murm_handover SET failed=?", [failed as i64])
             .map_err(err)?;
@@ -1745,7 +1849,7 @@ impl Target {
         tx.commit().map_err(err)
     }
     /// The rows left over after `after`, in slot order.
-    pub fn left_over(&self, after: i64, limit: usize) -> Result<Vec<(i64, Record)>> {
+    fn left_over_old(&self, after: i64, limit: usize) -> Result<Vec<(i64, Record)>> {
         let mut q = self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written,has_nodes,NULL, (SELECT json_group_array(addr ORDER BY addr) FROM aliases WHERE slot=records.slot) FROM records WHERE slot IN (SELECT slot FROM __murm_handover_left WHERE slot>?1) ORDER BY slot LIMIT ?2").map_err(err)?;
         let mut rows = q.query(params![after, limit as i64]).map_err(err)?;
         let mut out = Vec::new();
@@ -1763,7 +1867,7 @@ impl Target {
         }
         Ok(out)
     }
-    pub fn not_handed_over(&self) -> Result<u64> {
+    fn not_handed_over_old(&self) -> Result<u64> {
         let (slot, failed) = self.handover()?;
         let mut rest: u64 = self
             .db
@@ -2028,9 +2132,37 @@ impl Target {
         live: &[u64],
         removals: &BTreeMap<u64, i64>,
     ) -> Result<()> {
+        self.yo_expires = None;
         if !self.note_members(members, live, removals)? {
             return Ok(());
         }
+        let cutoff = now().saturating_sub(TOMBSTONE);
+        if self.yo.is_some() {
+            self.yo_expires = Some(self.yo_cutoff(cutoff)?);
+        }
+        if self.keeps_tombs() {
+            return Ok(());
+        }
+        // As in `discard_version`: gone for good before `yo.db` takes a row of the id.
+        let ours = self.yo.as_ref().is_some_and(|yo| yo.store.on()) && {
+            let table = crate::append::table_name();
+            self.db
+                .prepare_cached("SELECT 1 FROM records WHERE deleted<? AND id>? AND id<? LIMIT 1")
+                .and_then(|mut s| {
+                    s.exists(params![
+                        cutoff,
+                        format!("{table}\0"),
+                        format!("{table}\x01")
+                    ])
+                })
+                .map_err(err)?
+        };
+        self.synced(ours)?;
+        let done = self.expire_old(cutoff);
+        self.synced(false)?;
+        done
+    }
+    fn expire_old(&mut self, cutoff: i64) -> Result<()> {
         // Handing over (leaving, or removed): the tombstones not handed over yet go to the members first; those
         // handed over expire as anywhere.
         let held_from: Option<i64> = if self.draining {
@@ -2039,7 +2171,6 @@ impl Target {
             None
         };
         let tx = self.db.transaction().map_err(err)?;
-        let cutoff = now().saturating_sub(TOMBSTONE);
         {
             let mut stmt = tx.prepare_cached("SELECT id FROM records WHERE deleted < ?1 AND slot NOT IN (SELECT slot FROM spread) AND slot NOT IN (SELECT slot FROM __murm_home_due) AND (?2 IS NULL OR (slot <= ?2 AND slot NOT IN (SELECT slot FROM __murm_handover_left)))").map_err(err)?;
             for id in stmt

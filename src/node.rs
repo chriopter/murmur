@@ -1,5 +1,7 @@
 use crate::{
-    Config, Result, err, io_to_status, is_transport_error,
+    Config, Result,
+    append::YO_SLOTS,
+    err, io_to_status, is_transport_error,
     mesh::{
         Link, Links, SeenMap,
         wire::{
@@ -8,7 +10,7 @@ use crate::{
         },
     },
     not_connected, not_found, refused,
-    stray::{CopyAck, Lane, Record, Row, Target, Write},
+    stray::{CopyAck, Cursor, Lane, Record, Row, Target, Write},
     synchronized::{C, Command, Group, Roster, Store},
     timed_out,
 };
@@ -35,7 +37,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 #[cfg(test)]
-mod as_oy;
+pub(crate) mod as_oy;
 mod audit;
 mod detector;
 mod dispatch;
@@ -239,6 +241,7 @@ struct Inner {
     relations: Arc<BTreeMap<String, crate::relation::Relation>>,
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     checkpoints: Mutex<Vec<crate::checkpoint::Checkpoint>>,
+    yo_copier: Mutex<Option<crate::append::Copier>>,
     writes: tokio::sync::mpsc::Sender<Write>,
     parity_writes: tokio::sync::mpsc::Sender<ParityWrite>,
     parity_work: Arc<tokio::sync::Notify>,
@@ -323,6 +326,10 @@ impl Node {
         let key_path = dir.join(&cfg.node.key);
         let tables = cfg.effective_tables();
         let collected = cfg.collected.clone();
+        #[cfg(not(test))]
+        let yo = cfg.yo;
+        #[cfg(test)]
+        let yo = crate::append::raw::state(&cfg);
         let trust = crate::auth::Trust::of(&cfg)?;
         let founding = matches!(mode, Launch::Found);
         let (identity, store, mut target, (repair_queue, fresh_queue, repair_reader), checkpoints) =
@@ -353,6 +360,7 @@ impl Node {
                     target.forget_repair_state()?;
                 }
                 target.bind_legacy_nodes(&store.roster())?;
+                target.open_yo(&dir, yo)?;
                 Connection::open(dir.join("local.db"))
                     .map_err(err)?
                     .execute_batch(
@@ -640,6 +648,11 @@ impl Node {
             .node
             .queries
             .map_or_else(crate::limit::default_queries, |n| n.get().into());
+        let yo_store = target.yo_store().cloned();
+        let yo_copier = match &yo_store {
+            Some(store) => Some(crate::append::Copier::start(store)?),
+            None => None,
+        };
         let target = Arc::new(Mutex::new(target));
         let (writes, mut queued) = tokio::sync::mpsc::channel::<Write>(256);
         let (parity_writes, mut replicas) = tokio::sync::mpsc::channel::<ParityWrite>(32);
@@ -651,6 +664,7 @@ impl Node {
         let writer_store = links.store.clone();
         let mut writer_stop = stop.subscribe();
         let runtime = tokio::runtime::Handle::current();
+        let mut tend = yo_store.is_some().then(Instant::now);
         let writer = std::thread::Builder::new()
             .name("stray-writer".into())
             .spawn(move || {
@@ -674,7 +688,7 @@ impl Node {
                                 job.map(Some)
                             }
                             () = async {
-                                match collect {
+                                match collect.into_iter().chain(tend).min() {
                                     Some(due) => tokio::time::sleep_until(due.into()).await,
                                     None => std::future::pending().await,
                                 }
@@ -745,7 +759,21 @@ impl Node {
                             tracing::error!(%e, "deleted rows stay in their tables until the next start");
                         }
                         collect = target.collect_due();
+                        // What `yo.db` needs besides (`Target::tend`), a step at a time: the writes go first.
+                        let now = Instant::now();
+                        if tend.is_some_and(|due| due <= now) {
+                            let more = target.tend();
+                            let pause = if more {
+                                now.elapsed().max(TEND_PAUSE)
+                            } else {
+                                TEND_EVERY
+                            };
+                            tend = Some(Instant::now() + pause);
+                        }
                     }
+                }
+                if let Err(e) = writer_target.lock().unwrap().flush_yo() {
+                    tracing::warn!(%e, "copies noted since are checked again");
                 }
                 // None left lying for a version that may not know of them.
                 if let Err(e) = writer_target.lock().unwrap().collect() {
@@ -758,7 +786,9 @@ impl Node {
             query_readers: Arc::new(crate::query::Readers::new(
                 cfg.node.data_dir.join("stray.db"),
                 queries,
+                yo_store,
             )),
+            yo_copier: Mutex::new(yo_copier),
             asking: crate::limit::Limit::new(queries),
             lookups: crate::limit::Limit::new(2),
             target_line: crate::limit::Limit::new(2),
@@ -915,7 +945,13 @@ impl Node {
         }
     }
     pub fn connection(&self) -> Result<Connection> {
-        sync_io(|| attached(&self.0.cfg.node.data_dir))
+        sync_io(|| {
+            let db = attached(&self.0.cfg.node.data_dir)?;
+            self.0.query_readers.attach(&db)?;
+            #[cfg(test)]
+            self.0.query_readers.attach_all(&db)?;
+            Ok(db)
+        })
     }
     /// Retired from the mesh (a leave under way): its synced copy no longer follows, so its reads are stale.
     /// A linearizable read point, on any member, without a log entry. Once it returns, every write confirmed
@@ -1732,6 +1768,37 @@ impl Node {
                 .discard(&format!("{table}\0{id}"), None, true)
         })
     }
+    /// Of these ids of a stray table, those this node knows to be deleted, wherever its rows lie (`Config::yo_store`).
+    /// One it does not name may still be deleted elsewhere: the holders of a row know that, not every node.
+    pub fn deleted_here(&self, table: &str, ids: &[String]) -> Result<Vec<String>> {
+        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
+            return Err(err("expected stray table"));
+        }
+        sync_io(|| {
+            let mut deleted = Vec::new();
+            for part in ids.chunks(1000) {
+                let part: Vec<String> = part.iter().map(|id| format!("{table}\0{id}")).collect();
+                let found = self.0.query_readers.deleted_ids(&part)?;
+                deleted.extend(found.iter().map(|id| id[table.len() + 1..].to_owned()));
+            }
+            Ok(deleted)
+        })
+    }
+    /// What `YoStore::Back` does at a start (`Config::yo_store`), while the node runs: once this returns, new rows go to
+    /// `stray.db`, and those in `yo.db` follow a few at a time. No deletion of the table expires until all are there; then
+    /// the data dir loses its mark (`yo_store_holds`), and the next start removes the file. It holds for this run: start
+    /// the node with `Back` or `Off` from then on. Again, or without `yo.db`, it changes nothing.
+    pub fn yo_store_back(&self) -> Result<()> {
+        sync_io(|| {
+            self.0.target.lock().unwrap().yo_back();
+            Ok(())
+        })
+    }
+    /// What `yo.db` of this node holds. None: it has none, or all of it is in `stray.db` again. Cheap: from memory, and
+    /// the size of the file.
+    pub fn yo_state(&self) -> Option<crate::YoState> {
+        self.0.query_readers.yo_state()
+    }
     async fn heartbeat(&self) {
         let mut timer = tokio::time::interval(HEARTBEAT_TICK);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1949,7 +2016,9 @@ impl Node {
                         })
                         .collect::<Vec<_>>();
                     if !lost.is_empty() && self.0.cfg.cluster.repair_grace_secs > 0 {
-                        let Ok(slot) = self.with_target(|t| t.last_slot()).await else {
+                        let peers: Vec<u64> = lost.iter().map(|id| **id).collect();
+                        let Ok(slot) = self.with_target(move |t| t.begin_grace(&peers)).await
+                        else {
                             sleep(Duration::from_millis(350)).await;
                             continue;
                         };
@@ -2103,6 +2172,15 @@ impl Node {
                 {
                     tracing::error!(%e, "expire failed");
                 }
+                // The rest a step at a time, the writes in between.
+                while self
+                    .with_target(|t| t.expire_more())
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::error!(%e, "expire failed");
+                        false
+                    })
+                {}
                 last_expire = Instant::now();
             }
             tokio::select! {
@@ -2260,11 +2338,12 @@ impl Node {
         self.index_standalone_rows().await?;
         // Members may have been replaced while this node was cut off: offer to those of now.
         self.refresh_removed_roster().await;
-        let (mut slot, mut failed) = self.with_target(|t| t.handover()).await?;
+        let (mut slot, mut failed) = self.with_target(|t| t.handover_at()).await?;
         let mut retried = None;
         // First every row once, from the saved point on; rows no member keeps yet are noted and tried again at
         // the end, so that one of them holds back no other.
-        let (mut again_left, mut left_after, mut still_left) = (false, i64::MIN, false);
+        let (mut again_left, mut left_after, mut still_left) =
+            (false, Cursor::from(i64::MIN), false);
         loop {
             let after = if again_left { left_after } else { slot };
             let page = if again_left {
@@ -2364,9 +2443,9 @@ impl Node {
                     .collect();
                 self.with_target(move |t| t.handed(&done, failed)).await?;
                 still_left |= !left.is_empty();
-                left_after = last;
+                left_after.pass(last);
             } else {
-                slot = last;
+                slot.pass(last);
                 self.with_target(move |t| t.set_handover(slot, failed, &left))
                     .await?;
             }
@@ -2544,15 +2623,17 @@ impl Node {
         if scans.contains(&None) {
             self.index_standalone_rows().await?;
         }
-        let through = self.with_target(|t| t.last_slot()).await?;
-        let (scan, mut after) = self.with_target(|t| t.sweep_cursor()).await?;
+        let through = self.with_target(|t| t.last()).await?;
+        let (scan, mut after) = self.with_target(|t| t.sweep_at()).await?;
+        let yo_grace = Arc::new(self.with_target(|t| Ok(t.yo_grace())).await?);
         for peer in scans.into_iter().skip(scan) {
-            while after < through {
+            while after.before(&through) {
                 let old = old.clone();
                 let new = new.clone();
                 let node = self.clone();
                 let changed = changed.clone();
                 let grace = grace.clone();
+                let yo_grace = yo_grace.clone();
                 let next = self
                     .parity_write(move |t| {
                         let compare =
@@ -2561,7 +2642,14 @@ impl Node {
                                     let mut eligible = live.clone();
                                     eligible.extend(
                                         g.iter()
-                                            .filter(|(_, (_, through))| slot <= *through)
+                                            .filter(|(id, (_, through))| {
+                                                let ours = yo_grace.get(id).copied();
+                                                slot <= if slot > YO_SLOTS {
+                                                    ours.unwrap_or(0)
+                                                } else {
+                                                    *through
+                                                }
+                                            })
                                             .map(|(id, _)| *id),
                                     );
                                     if eligible.len() != live.len() {
@@ -2641,11 +2729,11 @@ impl Node {
                     })
                     .await?;
                 let Some(slot) = next else { break };
-                after = slot;
+                after.pass(slot);
                 self.0.parity_work.notify_one();
             }
             self.parity_write(|t| t.advance_scan()).await?;
-            after = 0;
+            after = Cursor::default();
         }
         Ok(())
     }
@@ -3007,7 +3095,7 @@ impl Node {
         self.0
             .query_readers
             .answering
-            .run(move || readers.snapshot(|db| crate::query::deleted_ids(db, &ids)))
+            .run(move || readers.deleted_ids(&ids))
             .await
     }
 
@@ -3017,6 +3105,8 @@ impl Node {
             .relations
             .get(table)
             .is_some_and(|r| r.collected.is_some())
+            // Read with those of `yo.db`, without deleted ones.
+            && !self.0.query_readers.both(table)
     }
 
     async fn visit_peer<F>(
@@ -3472,11 +3562,14 @@ impl Node {
                 blob: None,
             })));
         }
-        let tomb = db
-            .prepare_cached("SELECT 1 FROM records WHERE id=? AND deleted IS NOT NULL")
-            .map_err(err)?
-            .exists([format!("{table}\0{id}")])
-            .map_err(err)?;
+        let id = format!("{table}\0{id}");
+        // This way round: a deletion goes from `yo.db` to `stray.db` only.
+        let tomb = self.0.query_readers.gone(&id)
+            || db
+                .prepare_cached("SELECT 1 FROM records WHERE id=? AND deleted IS NOT NULL")
+                .map_err(err)?
+                .exists([id])
+                .map_err(err)?;
         Ok(tomb.then_some(None))
     }
 
@@ -4078,7 +4171,7 @@ impl Node {
         )
         .await;
         // From where an earlier drain of this leave got to: the rows before are kept by a member already.
-        let mut slot = self.with_target(|t| t.leave_slot()).await?;
+        let mut slot = self.with_target(|t| t.leave_at()).await?;
         let mut retried = None;
         loop {
             let s = slot;
@@ -4086,8 +4179,7 @@ impl Node {
                 .with_target(move |t| Ok(t.batch(s, 1, None)?.pop()))
                 .await?;
             let Some((k, record)) = next else {
-                self.with_target(|t| t.reset_handover(t.last_slot()?))
-                    .await?;
+                self.with_target(|t| t.reset_handover(t.last()?)).await?;
                 return Ok(());
             };
             let holders = self.placement_on(
@@ -4156,7 +4248,7 @@ impl Node {
                     record.row.id
                 )));
             }
-            slot = k;
+            slot.pass(k);
             // Handed over up to here: what lies before may be let go and its tombstones expire, also if this
             // leave fails and the node stays retired. Should it be removed instead, it offers everything again.
             self.with_target(move |t| t.set_leave(k)).await?;
@@ -4191,12 +4283,13 @@ impl Node {
             tracing::warn!(%e, "marks of other members not saved");
         }
         let checkpoints = std::mem::take(&mut *self.0.checkpoints.lock().unwrap());
+        let copier = self.0.yo_copier.lock().unwrap().take();
         let writer = self.0.writer.lock().unwrap().take();
         tokio::task::spawn_blocking(move || {
             if let Some(writer) = writer {
                 writer.join().expect("stray writer panicked");
             }
-            drop(checkpoints);
+            drop((checkpoints, copier));
         })
         .await
         .map_err(err)?;
@@ -4284,6 +4377,10 @@ fn attached(dir: &Path) -> Result<Connection> {
     .map_err(err)?;
     Ok(c)
 }
+
+/// How often the stray writer looks what `yo.db` needs, and its shortest pause between two steps of it.
+const TEND_EVERY: Duration = Duration::from_secs(1);
+const TEND_PAUSE: Duration = Duration::from_millis(5);
 
 /// How long the stray writer waits after the first of a few foreground writes before it commits them (group commit).
 const GROUP_WAIT: Duration = Duration::from_millis(2);
@@ -5856,6 +5953,25 @@ fn test_row(id: &str) -> Row {
         blob: None,
     }
 }
+// From now on the node stores nothing `refuses` says, as with a failing disk, also after a restart; none: all again.
+// With true for a record that is new there, false for a deletion of what it has.
+#[cfg(test)]
+fn refuse(n: &Node, refuses: Option<fn(&Record, bool) -> bool>) {
+    let refuses = refuses.map(|f| Arc::new(f) as crate::stray::testing::Refuses);
+    n.0.target.lock().unwrap().refuse(refuses);
+}
+// The node loses what it has under these ids, and does not know it.
+#[cfg(test)]
+fn lose(t: &mut Target, ids: &[String]) -> Result<()> {
+    for id in ids {
+        let r = t
+            .lookup(id)?
+            .unwrap_or_else(|| panic!("{id:?} is not here"));
+        t.discard(id, r.deleted, false)?;
+        assert!(t.lookup(id)?.is_none());
+    }
+    Ok(())
+}
 // Live copies in table mail: all, or of one row.
 #[cfg(test)]
 fn live_copies(n: &Node, id: &str) -> u32 {
@@ -6022,43 +6138,51 @@ async fn a_removed_node_s_rows_reach_the_member_that_can_store_them() {
     let [first, second, taker] = others[..] else {
         panic!()
     };
-    let db = first.connection().unwrap();
-    // Compared as bytes: the id is the table, a NUL and the row's id.
-    db.execute_batch(
-        "CREATE TRIGGER stray.failing BEFORE INSERT ON records
-         WHEN substr(CAST(NEW.id AS BLOB),1,10)=x'6D61696C00627573792D'
-         BEGIN SELECT RAISE(ABORT,'disk I/O error'); END",
-    )
-    .unwrap();
-    // The fixture itself: the busy rows, and only they, fail there (a text comparison would stop at the NUL
-    // between table and id, and never match).
-    let insert = |id: &str| {
-        db.execute_batch("BEGIN").unwrap();
-        let done = db.execute(
-            "INSERT INTO stray.records(id, addr, value, blob) VALUES(?, '', '', 0)",
-            [format!("mail\0{id}")],
-        );
-        db.execute_batch("ROLLBACK").unwrap();
-        done
+    refuse(
+        first,
+        Some(|r, new| new && r.row.id.starts_with("mail\0busy-")),
+    );
+    refuse(second, Some(|_, new| new));
+    // The fixture itself: the busy rows, and only they, fail at the first, and all at the second.
+    let probe = |n: &Node, id: &'static str| {
+        let n = n.clone();
+        async move {
+            let mut row = test_row(id);
+            row.id = format!("mail\0{id}");
+            let record = Record {
+                path: None,
+                known_holders: None,
+                digest: None,
+                has_nodes: false,
+                addr: row.id.clone(),
+                aliases: vec![],
+                written: 1,
+                row,
+                deleted: None,
+            };
+            let key = record.row.id.clone();
+            let done = n.merge_batch(vec![record]).await.unwrap().pop().unwrap();
+            if done.is_ok() {
+                n.with_target(move |t| lose(t, &[key])).await.unwrap();
+            }
+            done
+        }
     };
-    let busy = insert("busy-probe").expect_err("the busy trigger does not fire");
-    assert!(busy.to_string().contains("disk I/O error"), "{busy}");
-    insert("gone-probe").unwrap();
-    for id in ids.iter().filter(|id| id.starts_with("gone")) {
-        db.execute(
-            "INSERT INTO stray.__murm_released VALUES(?)",
-            [format!("mail\0{id}")],
-        )
-        .unwrap();
+    for (n, id) in [
+        (first, "busy-probe"),
+        (second, "busy-probe"),
+        (second, "gone-probe"),
+    ] {
+        let busy = probe(n, id).await.expect_err("nothing fails there");
+        assert!(busy.to_string().contains("disk I/O error"), "{busy}");
     }
-    second
-        .connection()
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER stray.failing BEFORE INSERT ON records
-             BEGIN SELECT RAISE(ABORT,'disk I/O error'); END",
-        )
-        .unwrap();
+    probe(first, "gone-probe").await.unwrap();
+    {
+        let target = first.0.target.lock().unwrap();
+        for id in ids.iter().filter(|id| id.starts_with("gone")) {
+            target.note_released(&format!("mail\0{id}"));
+        }
+    }
     // z's view of who is in reach, held for the whole test.
     let view = tokio::spawn({
         let (z, near, far) = (z.clone(), [first.id(), second.id()], taker.id());
@@ -6095,8 +6219,10 @@ async fn a_removed_node_s_rows_reach_the_member_that_can_store_them() {
     let held = || held_at(taker);
     let handed = timeout(Duration::from_secs(30), async {
         loop {
-            let (slot, _) = z.with_target(|t| t.handover()).await.unwrap();
-            if slot > 0 && z.with_target(|t| t.not_handed_over()).await.unwrap() == 0 {
+            let (slot, _) = z.with_target(|t| t.handover_at()).await.unwrap();
+            if slot != Cursor::default()
+                && z.with_target(|t| t.not_handed_over()).await.unwrap() == 0
+            {
                 break;
             }
             sleep(Duration::from_millis(100)).await;
@@ -6104,7 +6230,7 @@ async fn a_removed_node_s_rows_reach_the_member_that_can_store_them() {
     })
     .await;
     view.abort();
-    let (_, failed) = z.with_target(|t| t.handover()).await.unwrap();
+    let (_, failed) = z.with_target(|t| t.handover_at()).await.unwrap();
     assert!(
         handed.is_ok() && failed == 0 && held() == ids.len(),
         "{} of {} rows held by the member that can store them, {failed} given up",
@@ -6137,13 +6263,8 @@ async fn a_row_no_member_keeps_holds_back_no_other() {
         .await
         .unwrap();
     for n in [&leader, a] {
-        n.connection()
-            .unwrap()
-            .execute(
-                "INSERT INTO stray.__murm_released VALUES('mail'||char(0)||'kept-by-none')",
-                [],
-            )
-            .unwrap();
+        let target = n.0.target.lock().unwrap();
+        target.note_released("mail\0kept-by-none");
     }
     remove_unheard(&leader, z, &leader).await;
     let others = ["after-0", "after-1", "after-2", "file"];
@@ -6330,22 +6451,13 @@ async fn a_removed_node_offers_again_what_a_failed_leave_gave_a_member_now_gone(
     for id in ["r1", "r2"] {
         a.put_stray("mail", test_row(id), &["a"]).await.unwrap();
     }
-    let refuse = |n: &Node, id: &str, on: bool| {
-        let sql = if on {
-            format!(
-                "CREATE TRIGGER stray.no_{id} BEFORE INSERT ON records WHEN NEW.id='mail'||char(0)||'{id}'
-                 BEGIN SELECT RAISE(ABORT,'disk I/O error'); END"
-            )
-        } else {
-            format!("DROP TRIGGER stray.no_{id}")
-        };
-        n.connection().unwrap().execute_batch(&sql).unwrap();
-    };
     for n in [&leader, c1, c2] {
-        refuse(n, "r1", true);
-        refuse(n, "r2", true);
+        refuse(
+            n,
+            Some(|r, new| new && ["mail\0r1", "mail\0r2"].contains(&r.row.id.as_str())),
+        );
     }
-    refuse(b, "r2", true);
+    refuse(b, Some(|r, new| new && r.row.id.as_str() == "mail\0r2"));
     // The leave asks the members a sees: all of them.
     timeout(Duration::from_secs(20), async {
         while a.live_members().len() != 5 {
@@ -6378,8 +6490,7 @@ async fn a_removed_node_offers_again_what_a_failed_leave_gave_a_member_now_gone(
     .await
     .expect("b not removed");
     for n in [&leader, c1, c2] {
-        refuse(n, "r1", false);
-        refuse(n, "r2", false);
+        refuse(n, None);
     }
     // Then a, which learns it from the log and hands over what it holds.
     remove_quietly(&leader, a, c1, true).await;
@@ -6577,13 +6688,13 @@ async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
         1,
         "a row its holders still have was not taken in"
     );
-    a.connection()
-        .unwrap()
-        .execute(
-            "DELETE FROM stray.records WHERE id='mail'||char(0)||'gone' AND deleted IS NOT NULL",
-            [],
-        )
-        .unwrap();
+    a.with_target(|t| {
+        let r = t.lookup("mail\0gone")?.expect("a has no tombstone");
+        assert!(r.deleted.is_some());
+        lose(t, &["mail\0gone".into()])
+    })
+    .await
+    .unwrap();
     to_a.copy_delay_ms
         .store(0, std::sync::atomic::Ordering::Relaxed);
     sleep(Duration::from_secs(6)).await;

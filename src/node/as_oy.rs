@@ -3,7 +3,7 @@
 // 19 digits, rows of 1 to 4 KB, each put at the node that takes it and at the one its device fetches at.
 use super::*;
 
-pub(super) const TABLES: [(&str, &str); 2] = [
+pub(crate) const TABLES: [(&str, &str); 2] = [
     (
         "message",
         "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, from_node TEXT, to_node TEXT, device TEXT, received_at INTEGER, envelope TEXT);
@@ -19,7 +19,7 @@ pub(super) const TABLES: [(&str, &str); 2] = [
     ),
 ];
 /// `collect_deletes_s` where Oy's hub.toml has none.
-pub(super) const COLLECT: Duration = Duration::from_secs(10);
+pub(crate) const COLLECT: Duration = Duration::from_secs(10);
 const NODES: [&str; 3] = ["fra-1", "ord", "nrt"];
 /// Their zones: one each, as they stand, or two in one.
 const ZONES: [[&str; 3]; 2] = [["eu", "us", "ap"], ["eu", "us", "eu"]];
@@ -49,6 +49,11 @@ pub(super) async fn mesh(zones: [&str; 3]) -> (tempfile::TempDir, Vec<Node>) {
         cfg.node.id = name.into();
         cfg.node.zone = zone.into();
         cfg.node.data_dir = dir.path().join(name);
+        // `MURM_OY_YO`: `message` in `yo.db`, on every node (`on`) or on all but the first (`mixed`).
+        let yo = std::env::var("MURM_OY_YO").ok();
+        if yo.is_some_and(|yo| yo == "on" || (yo == "mixed" && !nodes.is_empty())) {
+            cfg.yo_store("message", crate::YoStore::On).unwrap();
+        }
         let node = match nodes.first() {
             None => Node::found(cfg).await,
             Some(first) => Node::join(cfg.clone(), &authorize(&cfg, first)).await,
@@ -190,9 +195,17 @@ impl Wanted {
                     let live = format!(
                         "SELECT 1 FROM stray.records r WHERE r.id='{table}'||char(0)||m.id AND r.deleted IS NULL"
                     );
-                    for id in ids(format!(
-                        "SELECT m.id FROM stray.{table} m WHERE EXISTS({live})"
-                    )) {
+                    let both = n.0.query_readers.both(table);
+                    let mut there = ids(if both {
+                        format!("SELECT id FROM {table}")
+                    } else {
+                        format!("SELECT m.id FROM stray.{table} m WHERE EXISTS({live})")
+                    });
+                    let rows = there.len();
+                    there.sort();
+                    there.dedup();
+                    assert_eq!(there.len(), rows, "{what}: {at}: a row twice in {table}");
+                    for id in there {
                         *copies.entry(id).or_default() += 1;
                     }
                     let half = ids(format!(
@@ -209,9 +222,7 @@ impl Wanted {
                         wrong.push(format!("{at}: {} rows that are none any more", lying.len()));
                     }
                 }
-                let spread: i64 = db
-                    .query_row("SELECT count(*) FROM stray.spread", [], |r| r.get(0))
-                    .unwrap();
+                let spread = n.0.target.lock().unwrap().spread_len().unwrap();
                 if spread != 0 {
                     wrong.push(format!("{at}: {spread} to spread"));
                 }
@@ -277,16 +288,7 @@ fn apart(node: &Node, others: &[Node], on: bool) {
 /// tombstone away. Cut off then, it gets the live copy once more, and keeps it over the time when what was deleted before
 /// leaves its table, and over a start, until a holder tells it of the delete.
 async fn come_late(nodes: &mut [Node], at: usize, of: &[u64]) {
-    let count = |n: &Node, key: &str| -> i64 {
-        n.connection()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM stray.records WHERE id=?",
-                [key],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
+    let has = |n: &Node, key: &str| n.0.target.lock().unwrap().lookup(key).unwrap().is_some();
     let others = nodes.iter().enumerate().filter(|(i, _)| *i != at);
     let others: Vec<Node> = others.map(|(_, n)| n.clone()).collect();
     let mut tombs = Vec::new();
@@ -333,7 +335,7 @@ async fn come_late(nodes: &mut [Node], at: usize, of: &[u64]) {
     let last = last.expect("none of the deleted rows is held elsewhere alone");
     nodes[at].first_copy(last).await.unwrap();
     timeout(Duration::from_secs(5), async {
-        while keys.iter().any(|key| count(&nodes[at], key) != 0) {
+        while keys.iter().any(|key| has(&nodes[at], key)) {
             sleep(Duration::from_millis(20)).await;
         }
     })

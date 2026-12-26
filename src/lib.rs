@@ -1,4 +1,6 @@
 //! Full-mesh SQLite nodes. See the README for durability and placement semantics.
+#[doc(hidden)]
+pub mod append;
 mod auth;
 mod checkpoint;
 mod codec;
@@ -16,13 +18,14 @@ mod query;
 pub mod stray;
 mod synchronized;
 mod value;
+pub use append::{YoRows, YoState};
 pub use auth::{
     Authorization, Contact, Grant, OperatorKey, from_hex, key_id_hex, new_node_key,
     new_operator_key, node_key_id,
 };
 pub use config::{
     ClusterConfig, Config, NodeConfig, Parity, Peer, Role, SchemaSource, Table, TableDefault,
-    check_markers,
+    YoStore, check_markers,
 };
 pub use mesh::WIRE_VERSION;
 pub use node::{
@@ -33,6 +36,11 @@ pub use rusqlite::types::Value;
 pub use stray::Row;
 pub use value::WriteResult;
 pub type Result<T> = std::io::Result<T>;
+/// Whether the file `restored-from-backup` in this data dir is the mark of `Config::yo_store`, not that of a real backup:
+/// rows lie in `yo.db`, and only a version that knows it may start here. False without the file.
+pub fn yo_store_holds(dir: &std::path::Path) -> bool {
+    append::locks(dir)
+}
 pub(crate) fn err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
 }

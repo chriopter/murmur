@@ -261,6 +261,8 @@ One `murmur.toml` per node; only `[node]` differs between nodes. The binary read
 |---|---|
 | `app.db` | synced tables |
 | `stray.db` | stray rows and their bookkeeping |
+| `yo.db` | only with `Config::yo_store`: the waiting rows of the stray table `message` |
+| `restored-from-backup` | only while `yo.db` holds rows: keeps versions that do not know `yo.db` from starting without them |
 | `local.db` | local tables |
 | Raft log | the synced write log |
 | `node.key` | the node's ML-DSA-87 seed (32 bytes, mode 0600); it belongs to this machine and this data dir, never copy it |
@@ -369,6 +371,33 @@ for result in node.delete_stray_many("message", &["id-1", "id-2"], &[tok_id]).aw
 }
 node.forget_local("message", &id)?;                       // drops only this node's copy
 ```
+
+#### Stray rows in a store that only appends
+
+A stray table named `message`, with the columns `id, from_node, to_node, device, received_at, envelope`, can keep its rows in `yo.db` instead of `stray.db`. That file is only appended to, and whole parts of it are dropped once their rows are gone, so a row that waits a short time and is deleted costs a fraction of the writes. It is each node's own choice; the others need not know it, and the calls for the table stay the same.
+
+```rust
+cfg.yo_store("message", YoStore::On)?;     // before the start: new rows go to yo.db, those in stray.db stay until they end
+let node = Node::start(cfg).await?;
+
+node.yo_state();                           // Some(YoState { on, rows, deletions, bytes }), None: nothing in yo.db
+node.deleted_here("message", &ids)?;       // those of these ids this node knows to be deleted, in either file
+node.yo_store_back()?;                     // while it runs: new rows go to stray.db again, the others are carried back
+```
+
+- **States:** `Off` is the default and creates nothing. `On` counts from a start on, never while the node runs. `Back` does at a start what `yo_store_back` does while it runs; without `yo.db` it is the same as `Off`, and `Off` with rows left in `yo.db` is the same as `Back`. Murmur does not keep the choice: the application sets it before each start.
+- **On the way back** `yo_state` counts down. No deletion of the table expires before the last row is in `stray.db`. Then `yo_state` is `None`, the mark `restored-from-backup` is gone, and the next start removes the file.
+- **The mark** `restored-from-backup` in the data dir is the one a restored backup has too, so that every version refuses to start on it. `murmur::yo_store_holds(data_dir)` says whether it is that of `yo.db`: an application that checks for the file itself lets this one through.
+- **The application's SQL** names the table `message`, without `stray.` before it: on `node.connection()` that is one table over both files. `stray.message` and `stray.records` show only what lies in `stray.db`.
+- **A copy of the data dir** takes the rows along with `YoRows`, from another process too, while the node writes. The order matters, since rows move from `yo.db` to `stray.db` and never the other way:
+
+```rust
+let yo = murmur::YoRows::read(data_dir)?;  // 1. yo.db as it is now
+// 2. copy stray.db and open the copy
+yo.into_copy(&copy)?;                      // 3. the rows, as if they had always been in stray.db
+```
+
+The copy then reads like that of a node without `yo.db`, by any version, and needs neither `yo.db` nor the mark. Copy neither.
 
 #### Local: this node only
 
