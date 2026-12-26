@@ -1049,3 +1049,7 @@ enum Way {
     Later,
     Told(Result<CopyAck>),
 }
+
+#[cfg(test)]
+#[path = "both_tests.rs"]
+mod tests;

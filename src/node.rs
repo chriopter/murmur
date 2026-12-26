@@ -52,6 +52,8 @@ mod roles;
 mod rpc;
 #[cfg(test)]
 mod upgrade;
+#[cfg(test)]
+mod yo;
 pub(crate) use detector::Suspicion;
 
 const POINT_PROBES: usize = 8;

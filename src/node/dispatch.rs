@@ -711,6 +711,56 @@ mod tests {
         }
     }
 
+    // Rows of `yo.db` lie behind any new one of `stray.db`: with one place for both the scan would pass over that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scan_finds_what_came_to_stray_db_behind_the_rows_of_yo_db() {
+        use super::super::yo::{mesh, message};
+        let (_dir, nodes) = mesh(&[("l", crate::YoStore::On), ("a", crate::YoStore::Off)]).await;
+        let source = &nodes[0];
+        let workers: Vec<_> = source.0.tasks.lock().unwrap().drain(2..5).collect();
+        for job in workers {
+            job.abort();
+            let _ = job.await;
+        }
+        let reader = source
+            .with_target({
+                let p = source.0.cfg.node.data_dir.join("stray.db");
+                move |t| t.reader(&p)
+            })
+            .await
+            .unwrap();
+        let mut planner = Planner::open(reader).unwrap();
+        let mut seen = BTreeSet::new();
+        // `x` is none of `yo.db`.
+        for id in ["1", "2", "x1", "3", "x2", "x3"] {
+            let row = message(id);
+            source.put_stray("message", row, &["l", "a"]).await.unwrap();
+            planner
+                .step(source, Lane::Fresh, vec![], vec![], true)
+                .unwrap();
+            while planner.scan.is_some() {
+                planner
+                    .step(source, Lane::Fresh, vec![], vec![], false)
+                    .unwrap();
+            }
+            let slots: BTreeSet<i64> = planner
+                .db
+                .prepare("SELECT slot FROM item")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let new: Vec<_> = slots.difference(&seen).copied().collect();
+            assert_eq!(new.len(), 1, "{id} was passed over");
+            assert_eq!(new[0] > YO_SLOTS, !id.starts_with('x'), "{id}");
+            seen = slots;
+        }
+        for n in &nodes {
+            n.stop().await.unwrap();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn newer_members_named_while_a_copy_completes_count_too() {
         // The acknowledgements were counted by the old member list; a member names a newer one after the first
