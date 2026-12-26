@@ -317,6 +317,7 @@ impl Node {
         Self::launch(cfg, socket, Launch::Join(authorization)).await
     }
     async fn launch(mut cfg: Config, socket: TcpListener, mode: Launch<'_>) -> Result<Self> {
+        crate::without_access_times();
         cfg.resolve()?;
         let dir = cfg.node.data_dir.clone();
         let key_path = dir.join(&cfg.node.key);
