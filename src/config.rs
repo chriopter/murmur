@@ -199,15 +199,15 @@ pub enum TableDefault {
     Synced,
     Local,
 }
-/// Where the rows of a stray table lie on this node (`Config::yo_store`).
+/// Where the rows of a stray table lie on this node (`Config::append_store`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum YoStore {
+pub enum AppendStore {
     /// In `stray.db`, as those of every other table.
     #[default]
     Off,
-    /// New rows go to `yo.db`; those in `stray.db` stay there until they end.
+    /// New rows go to `append.db`; those in `stray.db` stay there until they end.
     On,
-    /// New rows go to `stray.db`, and those in `yo.db` go back there, a few at a time.
+    /// New rows go to `stray.db`, and those in `append.db` go back there, a few at a time.
     Back,
 }
 /// The longest `Config::collect_deletes`: what a delete leaves lying stays a matter of seconds.
@@ -224,8 +224,8 @@ pub struct Config {
     registered: BTreeMap<String, String>,
     /// How long deleted rows of a stray table are collected (`collect_deletes`), by table.
     pub(crate) collected: BTreeMap<String, std::time::Duration>,
-    /// The state of the one table that may lie in `yo.db` (`yo_store`).
-    pub(crate) yo: YoStore,
+    /// The state of the one table that may lie in `append.db` (`append_store`).
+    pub(crate) append: AppendStore,
     /// Test only: the full repair sweep this often instead of hourly.
     #[cfg(test)]
     pub(crate) full_repair_every: Option<std::time::Duration>,
@@ -251,7 +251,7 @@ impl TryFrom<RawConfig> for Config {
             table_default,
             registered: BTreeMap::new(),
             collected: BTreeMap::new(),
-            yo: YoStore::Off,
+            append: AppendStore::Off,
             #[cfg(test)]
             full_repair_every: None,
         })
@@ -419,7 +419,7 @@ impl Config {
             table_default,
             registered: BTreeMap::new(),
             collected: BTreeMap::new(),
-            yo: YoStore::Off,
+            append: AppendStore::Off,
             #[cfg(test)]
             full_repair_every: None,
         };
@@ -486,29 +486,30 @@ impl Config {
         }
         Ok(())
     }
-    /// Where new rows of the stray table `table` lie on this node: in `stray.db` (`Off`, the default) or in `yo.db`, a
-    /// store that only appends (`On`), and with `Back` the way from there to `stray.db` again. Only for `message`, with
-    /// the columns `id, from_node, to_node, device, received_at, envelope`; a row that does not have them as that store
-    /// keeps them (a decimal id, a device of 32 hex digits, an envelope in base64) lies in `stray.db` as before. A node's
-    /// own choice, the others need not know it. Call it before `Node::start` / `Node::join`.
+    /// Where new rows of the stray table `table` lie on this node: in `stray.db` (`Off`, the default) or in
+    /// `append.db`, a store that only appends (`On`), and with `Back` the way from there to `stray.db` again. Only for
+    /// `message`, with the columns `id, from_node, to_node, device, received_at, envelope`; a row that does not have
+    /// them as that store keeps them (a decimal id, a device of 32 hex digits, an envelope in base64) lies in
+    /// `stray.db` as before. A node's own choice, the others need not know it. Call it before `Node::start` /
+    /// `Node::join`.
     ///
-    /// `On` counts from a start on; back while the node runs is `Node::yo_store_back`. `Back` without `yo.db` is the same
-    /// as `Off` and creates nothing. Murmur does not keep the choice: set it before each start.
+    /// `On` counts from a start on; back while the node runs is `Node::append_store_back`. `Back` without `append.db`
+    /// is the same as `Off` and creates nothing. Murmur does not keep the choice: set it before each start.
     ///
-    /// While `yo.db` holds rows, the data dir has the file `restored-from-backup`, which keeps versions that do not know
-    /// `yo.db` from starting on it (`yo_store_holds`). SQL of the application reads the table as `message`, without
-    /// `stray.` before it.
-    pub fn yo_store(&mut self, table: &str, state: YoStore) -> Result<()> {
+    /// While `append.db` holds rows, the data dir has the file `restored-from-backup`, as a restored backup has
+    /// it: an application that refuses that one does not start there with a version that lacks `append.db`, and lets this
+    /// one through (`append_store_holds`). SQL of the application reads the table as `message`, without `stray.` before it.
+    pub fn append_store(&mut self, table: &str, state: AppendStore) -> Result<()> {
         if !matches!(self.tables.get(table), Some(Table::Stray { .. })) {
             return Err(err(format!("{table} is not a stray table here")));
         }
         if table != crate::append::TABLE_NAME {
             return Err(err(format!(
-                "only {} can lie in yo.db, not {table}",
+                "only {} can lie in append.db, not {table}",
                 crate::append::TABLE_NAME
             )));
         }
-        self.yo = state;
+        self.append = state;
         Ok(())
     }
     /// Where the schema of a stray table comes from: the application's (`stray_schema`), the config's (deprecated),

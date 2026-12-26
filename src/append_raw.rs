@@ -1,11 +1,12 @@
-//! Test only: the mesh tests a second time, their table `mail(id, value)` in `yo.db` (`MURM_TEST_YO`: `on` for every node,
-//! `mixed` for every other one). Its ids are any text: each has a number in this process. A value is the envelope, and a
-//! test's connection sees the records, lanes and debts of both stores in the tables of `stray.db`, but cannot write there.
+//! Test only: the mesh tests a second time, their table `mail(id, value)` in `append.db` (`MURM_TEST_APPEND`: `on` for
+//! every node, `mixed` for every other one). Its ids are any text: each has a number in this process. A value is the
+//! envelope, and a test's connection sees the records, lanes and debts of both stores in the tables of `stray.db`, but
+//! cannot write there.
 use super::*;
 use rusqlite::types::Value;
 use std::sync::LazyLock;
 
-static MODE: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("MURM_TEST_YO").ok());
+static MODE: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("MURM_TEST_APPEND").ok());
 type Names = (HashMap<String, u64>, Vec<String>);
 static NAMES: LazyLock<Mutex<Names>> = LazyLock::new(Default::default);
 
@@ -13,7 +14,7 @@ pub fn on() -> bool {
     MODE.is_some()
 }
 /// The state for a node that names none, the same with each start.
-pub fn state(cfg: &crate::Config) -> crate::YoStore {
+pub fn state(cfg: &crate::Config) -> crate::AppendStore {
     let mail = cfg.effective_tables();
     let plain = matches!(
         mail.get(table_name()),
@@ -21,9 +22,9 @@ pub fn state(cfg: &crate::Config) -> crate::YoStore {
     );
     let odd = cfg.node.id.bytes().map(u32::from).sum::<u32>() % 2 == 1;
     match MODE.as_deref() {
-        Some("on") if plain => crate::YoStore::On,
-        Some("mixed") if plain && odd => crate::YoStore::On,
-        _ => cfg.yo,
+        Some("on") if plain => crate::AppendStore::On,
+        Some("mixed") if plain && odd => crate::AppendStore::On,
+        _ => cfg.append,
     }
 }
 pub fn number(text: &str) -> u64 {
@@ -37,7 +38,7 @@ pub fn name(id: u64) -> String {
     NAMES.lock().unwrap().1[id as usize - 1].clone()
 }
 
-/// The tables of `stray.db` as `stray` of `db`, with what lies in `yo.db`.
+/// The tables of `stray.db` as `stray` of `db`, with what lies in `append.db`.
 pub fn attach_all(db: &Connection, store: &Store, path: &Path) -> Result<()> {
     let own = Connection::open(path).map_err(err)?;
     let tables: Vec<String> = own
@@ -169,7 +170,7 @@ unsafe impl VTabCursor for UnionCursor<'_> {
         let Union {
             store, path, table, ..
         } = self.table;
-        // This way round: a row goes from `yo.db` to `stray.db` only. One in both shows twice, for a moment.
+        // This way round: a row goes from `append.db` to `stray.db` only. One in both shows twice, for a moment.
         self.rows = ours(store, table)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
         let db = Connection::open(path)?;

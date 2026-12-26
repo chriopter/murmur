@@ -1,44 +1,46 @@
-//! `Target` over both stores: `stray.db`, and `yo.db` (`append::Store`) for the one table that may lie there
-//! (`Config::yo_store`). One writer decides for both in one order: a deletion in `yo.db` counts before a row in
-//! `stray.db`, and that before a row in `yo.db`.
+//! `Target` over both stores: `stray.db`, and `append.db` (`append::Store`) for the one table that may lie there
+//! (`Config::append_store`). One writer decides for both in one order: a deletion in `append.db` counts before a row in
+//! `stray.db`, and that before a row in `append.db`.
 //!
-//! New rows of `stray.db` lie behind any slot of `yo.db`. So whoever goes through the rows keeps a place for each store
-//! (`Cursor`): with one, he would pass over them.
+//! New rows of `stray.db` lie behind any slot of `append.db`. So whoever goes through the rows keeps a place for each
+//! store (`Cursor`): with one, he would pass over them.
 use super::*;
-use crate::append::{self, Debt, Done, Op, Place, Stand, Store, There, Tomb, YO_SLOTS, Yo};
-use crate::{Value, YoStore, refused};
+use crate::append::{
+    self, APPEND_SLOTS, Debt, Done, Op, Place, Stand, Store, There, Tomb, Waiting,
+};
+use crate::{AppendStore, Value, refused};
 use std::{collections::BTreeSet, path::Path};
 
-/// So many go back to `stray.db` with one step, and so many move within `yo.db`.
+/// So many go back to `stray.db` with one step, and so many move within `append.db`.
 const STEP: usize = 64;
 
 /// How far each store was gone through.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Cursor {
     pub old: i64,
-    /// A slot of `yo.db` (`YO_SLOTS`), or anything lower for its beginning.
-    pub yo: i64,
+    /// A slot of `append.db` (`APPEND_SLOTS`), or anything lower for its beginning.
+    pub append: i64,
 }
 /// Every slot up to this one.
 impl From<i64> for Cursor {
     fn from(slot: i64) -> Self {
         Self {
             old: slot,
-            yo: slot,
+            append: slot,
         }
     }
 }
 impl Cursor {
     pub fn pass(&mut self, slot: i64) {
-        *(if slot > YO_SLOTS {
-            &mut self.yo
+        *(if slot > APPEND_SLOTS {
+            &mut self.append
         } else {
             &mut self.old
         }) = slot;
     }
     /// Whether rows up to `through` may be left.
     pub fn before(&self, through: &Self) -> bool {
-        self.old < through.old || self.yo < through.yo
+        self.old < through.old || self.append < through.append
     }
 }
 
@@ -74,12 +76,12 @@ impl Both {
     }
 }
 
-/// Slots of `stray.db`, and those of `yo.db`.
+/// Slots of `stray.db`, and those of `append.db`.
 fn split(slots: &[i64]) -> (Vec<i64>, Vec<i64>) {
-    slots.iter().partition(|slot| **slot <= YO_SLOTS)
+    slots.iter().partition(|slot| **slot <= APPEND_SLOTS)
 }
 
-/// The columns of the table as `yo.db` keeps them.
+/// The columns of the table as `append.db` keeps them.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Columns {
@@ -118,7 +120,7 @@ fn place(r: &Record, from: String, to: String) -> Option<Place> {
         aliases: r.aliases.clone(),
     })
 }
-/// The record as `yo.db` takes it. None: not one that comes back from there as it was.
+/// The record as `append.db` takes it. None: not one that comes back from there as it was.
 fn operation(id: u64, r: &Record) -> Option<Op> {
     use base64::Engine;
     if let Some(at) = r.deleted {
@@ -136,7 +138,7 @@ fn operation(id: u64, r: &Record) -> Option<Op> {
     }
     #[cfg(test)]
     if append::raw::on() {
-        return Some(Op::Put(Yo {
+        return Some(Op::Put(Waiting {
             id,
             device: [0; 16],
             place: place(r, String::new(), String::new())?,
@@ -150,7 +152,7 @@ fn operation(id: u64, r: &Record) -> Option<Op> {
         .decode(&c.envelope)
         .ok()
         .filter(|raw| append::b64(raw) == c.envelope)?;
-    Some(Op::Put(Yo {
+    Some(Op::Put(Waiting {
         id,
         device: append::unhex(&c.device)?,
         place: place(r, c.from_node, c.to_node)?,
@@ -178,16 +180,16 @@ fn empty_record(id: u64, place: Option<&Place>, written: i64) -> Record {
         deleted: None,
     }
 }
-/// A row of `yo.db` as `stray.db` takes it.
-pub(crate) fn record(yo: &Yo) -> Record {
-    let mut r = empty_record(yo.id, Some(&yo.place), yo.written);
+/// A row of `append.db` as `stray.db` takes it.
+pub(crate) fn record(row: &Waiting) -> Record {
+    let mut r = empty_record(row.id, Some(&row.place), row.written);
     #[cfg(test)]
     if append::raw::on() {
-        r.row.value = String::from_utf8(yo.envelope.clone()).unwrap();
+        r.row.value = String::from_utf8(row.envelope.clone()).unwrap();
         return r;
     }
-    r.row.value = serde_json::json!({"from_node":yo.place.from,"to_node":yo.place.to,"device":append::hex(&yo.device),
-        "received_at":yo.received_at,"envelope":append::b64(&yo.envelope)})
+    r.row.value = serde_json::json!({"from_node":row.place.from,"to_node":row.place.to,"device":append::hex(&row.device),
+        "received_at":row.received_at,"envelope":append::b64(&row.envelope)})
     .to_string();
     r
 }
@@ -201,30 +203,30 @@ pub(crate) fn owed(stand: &Stand) -> Debt {
             .then(|| (stand.dependencies.clone(), stand.due.clone())),
     }
 }
-/// Whether what `yo.db` has under the id belongs where this record does.
-fn belongs(yo: &Both, id: u64, r: &Record) -> bool {
+/// Whether what `append.db` has under the id belongs where this record does.
+fn belongs(append: &Both, id: u64, r: &Record) -> bool {
     let names = if r.has_nodes {
         [std::slice::from_ref(&r.addr), &r.aliases].concat()
     } else {
         Vec::new()
     };
-    yo.store.addresses(id) == Some(names)
+    append.store.addresses(id) == Some(names)
 }
-fn inserted(yo: &Yo) -> RowEvent {
+fn inserted(row: &Waiting) -> RowEvent {
     let text = |s: &str| Value::Text(s.into());
-    let id = append::name(yo.id);
+    let id = append::name(row.id);
     let values = [
         text(&id),
-        text(&yo.place.from),
-        text(&yo.place.to),
-        text(&append::hex(&yo.device)),
-        Value::Integer(yo.received_at),
-        text(&append::b64(&yo.envelope)),
+        text(&row.place.from),
+        text(&row.place.to),
+        text(&append::hex(&row.device)),
+        Value::Integer(row.received_at),
+        text(&append::b64(&row.envelope)),
     ];
     let columns = COLUMNS.map(String::from).into_iter().zip(values).collect();
     #[cfg(test)]
     let columns = if append::raw::on() {
-        let value = std::str::from_utf8(&yo.envelope).unwrap();
+        let value = std::str::from_utf8(&row.envelope).unwrap();
         vec![("id".into(), text(&id)), ("value".into(), text(value))]
     } else {
         columns
@@ -254,8 +256,8 @@ impl append::Stray for Target {
             None => There::Nothing,
         })
     }
-    fn put(&self, rows: &[(Yo, Stand)]) -> Result<()> {
-        self.take_back(rows.iter().map(|(yo, s)| (record(yo), owed(s))).collect())
+    fn put(&self, rows: &[(Waiting, Stand)]) -> Result<()> {
+        self.take_back(rows.iter().map(|(row, s)| (record(row), owed(s))).collect())
     }
     fn delete(&self, ends: &[(Tomb, Stand)]) -> Result<()> {
         let jumps = self.clock_jumps()?;
@@ -294,18 +296,14 @@ impl append::Stray for Target {
 }
 
 impl Target {
-    /// The way of the rows of `message` (`Config::yo_store`), before anybody reads or writes: what a crash left in both
-    /// stores is settled here.
-    pub fn open_yo(&mut self, dir: &Path, state: YoStore) -> Result<()> {
-        let path = dir.join("yo.db");
+    /// The way of the rows of `message` (`Config::append_store`), before anybody reads or writes: what a crash left in
+    /// both stores is settled here.
+    pub fn open_append(&mut self, dir: &Path, state: AppendStore) -> Result<()> {
+        append::remove_earlier(dir)?;
+        let path = dir.join("append.db");
         let mut exists = path.exists();
         if exists && append::is_void(&path)? {
-            for end in ["", "-wal", "-shm"] {
-                match fs::remove_file(dir.join(format!("yo.db{end}"))) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                }
-            }
+            append::remove(dir, "append.db")?;
             exists = false;
         }
         if !exists {
@@ -313,7 +311,7 @@ impl Target {
             self.db
                 .execute("DELETE FROM __murm_sweep WHERE id=2", [])
                 .map_err(err)?;
-            if state != YoStore::On {
+            if state != AppendStore::On {
                 if append::locks(dir) {
                     append::lock(dir, false)?;
                 }
@@ -334,13 +332,13 @@ impl Target {
         let fits = fits || append::raw::on();
         if !fits {
             return Err(err(format!(
-                "yo.db takes the table {} with the columns {} only",
+                "append.db takes the table {} with the columns {} only",
                 append::table_name(),
                 COLUMNS.join(", ")
             )));
         }
-        // What this file says of an id decides whether `yo.db` takes a row of it, and those are synced: what is said is on
-        // the disk too, from before this start on (`discard_version`, `expire`).
+        // What this file says of an id decides whether `append.db` takes a row of it, and those are synced: what is
+        // said is on the disk too, from before this start on (`discard_version`, `expire`).
         self.db
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .map_err(err)?;
@@ -359,18 +357,20 @@ impl Target {
         for id in released.iter().filter_map(|id| append::own(id)) {
             store.discard(id, None, None, &mut |_| ())?;
         }
-        store.set_on(state == YoStore::On);
-        self.yo = Some(Both::new(store)?);
+        store.set_on(state == AppendStore::On);
+        self.append = Some(Both::new(store)?);
         Ok(())
     }
-    /// False: `yo.db` is not in use.
+    /// False: `append.db` is not in use.
     #[cfg(test)]
     pub fn at_step(&self, hook: Option<Hook>) -> bool {
-        let yo = self
-            .yo
+        let append = self
+            .append
             .as_ref()
-            .filter(|yo| yo.store.on() || !yo.store.void());
-        yo.map(|yo| *yo.hook.borrow_mut() = hook).is_some()
+            .filter(|append| append.store.on() || !append.store.void());
+        append
+            .map(|append| *append.hook.borrow_mut() = hook)
+            .is_some()
     }
     /// Test: the deletions of `stray.db` are two days old.
     #[cfg(test)]
@@ -384,28 +384,31 @@ impl Target {
         let sql = "UPDATE __murm_contact SET clear=0";
         self.db.execute(sql, []).map(|_| ()).map_err(err)
     }
-    /// What `YoStore::Back` does at a start: from here on new rows go to `stray.db`, and `tend` carries the others there.
-    pub fn yo_back(&self) {
-        if let Some(yo) = &self.yo {
-            yo.store.set_on(false);
+    /// What `AppendStore::Back` does at a start: from here on new rows go to `stray.db`, and `tend` carries the others
+    /// there.
+    pub fn append_back(&self) {
+        if let Some(append) = &self.append {
+            append.store.set_on(false);
         }
     }
-    pub fn yo_store(&self) -> Option<&Store> {
-        self.yo.as_ref().map(|yo| &yo.store)
+    pub fn append_store(&self) -> Option<&Store> {
+        self.append.as_ref().map(|append| &append.store)
     }
-    /// `yo.db` and the id there, if the id may be its own.
-    fn of_yo(&self, id: &str) -> Option<(&Both, u64)> {
-        Some((self.yo.as_ref()?, append::own(id)?))
+    /// `append.db` and the id there, if the id may be its own.
+    fn appended(&self, id: &str) -> Option<(&Both, u64)> {
+        Some((self.append.as_ref()?, append::own(id)?))
     }
-    /// Every record gets into `stray.db` past this (`merge`): none whose id is decided in `yo.db`, or it were in both.
-    /// But for what `yo.db` gives back.
-    pub(super) fn not_of_yo(&self, id: &str) -> Result<()> {
-        let known = self.of_yo(id).is_some_and(|(yo, own)| yo.store.knows(own));
+    /// Every record gets into `stray.db` past this (`merge`): none whose id is decided in `append.db`, or it were in
+    /// both. But for what `append.db` gives back.
+    pub(super) fn not_appended(&self, id: &str) -> Result<()> {
+        let known = self
+            .appended(id)
+            .is_some_and(|(append, own)| append.store.knows(own));
         if !known || self.quiet.get() {
             return Ok(());
         }
-        debug_assert!(false, "a write for stray.db whose id yo.db has: {id:?}");
-        Err(err("this row belongs to yo.db"))
+        debug_assert!(false, "a write for stray.db whose id append.db has: {id:?}");
+        Err(err("this row belongs to append.db"))
     }
     /// The times of the jumps `note_members` saw, and how far.
     fn clock_jumps(&self) -> Result<Vec<(i64, i64)>> {
@@ -414,7 +417,7 @@ impl Target {
             .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
             .map_err(err)
     }
-    /// What `yo.db` gives back, on the disk when this returns. No change of the table: no event.
+    /// What `append.db` gives back, on the disk when this returns. No change of the table: no event.
     fn take_back(&self, records: Vec<(Record, Debt)>) -> Result<()> {
         if records.is_empty() {
             return Ok(());
@@ -456,12 +459,12 @@ impl Target {
             }
             return;
         }
-        let Some(yo) = &self.yo else {
+        let Some(append) = &self.append else {
             return self.write_old(batch, next);
         };
         let own = |w: &Write| append::own(&w.record.row.id).is_some();
         if !batch.iter().any(own) {
-            // It takes along what comes meanwhile, up to the first that may be one of `yo.db`.
+            // It takes along what comes meanwhile, up to the first that may be one of `append.db`.
             let mut held = None;
             self.write_old(batch, || {
                 if held.is_none() {
@@ -480,11 +483,11 @@ impl Target {
             batch.push(write);
         }
         while !batch.is_empty() {
-            batch = self.write_part(yo, batch);
+            batch = self.write_part(append, batch);
         }
     }
     /// As much of a batch as one commit in each store can take in its order. The rest is given back.
-    fn write_part(&self, yo: &Both, batch: Vec<Write>) -> Vec<Write> {
+    fn write_part(&self, append: &Both, batch: Vec<Write>) -> Vec<Write> {
         let subscriptions = self.events.writing();
         // An id that goes to `stray.db` now: what comes after it in this batch goes the same way.
         let (mut pinned, mut taken) = (BTreeSet::new(), BTreeSet::new());
@@ -492,7 +495,7 @@ impl Target {
         let mut batch = batch.into_iter().enumerate();
         let mut rest = Vec::new();
         while let Some((n, write)) = batch.next() {
-            match self.way(yo, &write, &mut pinned, &taken) {
+            match self.way(append, &write, &mut pinned, &taken) {
                 Way::Later => {
                     rest.push(write);
                     rest.extend(batch.by_ref().map(|(_, w)| w));
@@ -513,17 +516,17 @@ impl Target {
                 Way::There => there.push((n, write)),
                 Way::Told(answer) => {
                     #[cfg(test)]
-                    self.trace_write("yo.db", &write, &answer);
+                    self.trace_write("append.db", &write, &answer);
                     drop(write.reply.send(answer));
                 }
             }
         }
-        match yo
+        match append
             .store
             .commit_owing(&ops, |id| append::Stray::there(self, id))
         {
             Ok(done) => {
-                yo.at("written here");
+                append.at("written here");
                 for (((n, write), (op, _)), done) in here.into_iter().zip(ops).zip(done) {
                     let answer = match done {
                         Done::There => {
@@ -547,7 +550,7 @@ impl Target {
                         _ => {}
                     }
                     #[cfg(test)]
-                    self.trace_write("yo.db", &write, &answer);
+                    self.trace_write("append.db", &write, &answer);
                     let _ = write.reply.send(answer);
                 }
             }
@@ -561,14 +564,14 @@ impl Target {
         if !there.is_empty() {
             there.sort_unstable_by_key(|(n, _)| *n);
             self.write_old(there.into_iter().map(|(_, w)| w).collect(), || None);
-            yo.at("written there");
+            append.at("written there");
         }
         rest
     }
-    /// `pinned`: ids that go to `stray.db` with this commit; `taken`: those that go to `yo.db`.
+    /// `pinned`: ids that go to `stray.db` with this commit; `taken`: those that go to `append.db`.
     fn way(
         &self,
-        yo: &Both,
+        append: &Both,
         write: &Write,
         pinned: &mut BTreeSet<u64>,
         taken: &BTreeSet<u64>,
@@ -577,13 +580,13 @@ impl Target {
         let Some(id) = append::own(&r.row.id).filter(|id| !pinned.contains(id)) else {
             return Way::There;
         };
-        if yo.store.halfway(id)
-            && let Err(e) = yo.store.arrive(self)
+        if append.store.halfway(id)
+            && let Err(e) = append.store.arrive(self)
         {
             return Way::Told(Err(e));
         }
-        let known = yo.store.knows(id);
-        if !known && !yo.store.on() {
+        let known = append.store.knows(id);
+        if !known && !append.store.on() {
             return Way::There;
         }
         if r.deleted.is_none() {
@@ -613,13 +616,13 @@ impl Target {
                 Way::There
             }
             // What is here came in the form this store takes: this is another row.
-            None if !yo.store.gone(id) || r.deleted.is_some() || !belongs(yo, id, r) => {
+            None if !append.store.gone(id) || r.deleted.is_some() || !belongs(append, id, r) => {
                 Way::Told(Err(conflict("immutable row ID conflict")))
             }
             None if write.parity => Way::Told(Err(err("row ID already deleted"))),
             // Deleted here, and it stays so: only what this write owes is noted.
             None => match place(r, String::new(), String::new()) {
-                Some(place) => Way::Here(Op::Put(Yo {
+                Some(place) => Way::Here(Op::Put(Waiting {
                     id,
                     device: [0; 16],
                     place,
@@ -631,12 +634,14 @@ impl Target {
             },
         }
     }
-    /// One step of what `yo.db` needs beside the writes: "done" that waited long enough, room, and with `Back` the way
-    /// of its rows to `stray.db`. True while there is more. Of the one writer, between its batches.
+    /// One step of what `append.db` needs beside the writes: "done" that waited long enough, room, and with `Back` the
+    /// way of its rows to `stray.db`. True while there is more. Of the one writer, between its batches.
     pub fn tend(&self) -> bool {
-        let Some(yo) = &self.yo else { return false };
-        let step = self.tend_step(yo);
-        let mut told = yo.told.borrow_mut();
+        let Some(append) = &self.append else {
+            return false;
+        };
+        let step = self.tend_step(append);
+        let mut told = append.told.borrow_mut();
         match step {
             Ok(more) => {
                 told.clear();
@@ -645,68 +650,74 @@ impl Target {
             Err(e) => {
                 if *told != e.to_string() {
                     *told = e.to_string();
-                    tracing::error!(%e, "yo.db: tried again");
+                    tracing::error!(%e, "append.db: tried again");
                 }
                 false
             }
         }
     }
-    fn tend_step(&self, yo: &Both) -> Result<bool> {
-        let late = yo.store.flush(false)?;
-        if yo.store.sweep(STEP, &mut |s| yo.at(s))? || late {
+    fn tend_step(&self, append: &Both) -> Result<bool> {
+        let late = append.store.flush(false)?;
+        if append.store.sweep(STEP, &mut |s| append.at(s))? || late {
             return Ok(true);
         }
         // Who goes through the rows now would miss one that goes from one store to the other behind them.
-        if yo.store.on() || yo.store.void() || self.draining || self.pending_sweep()?.is_some() {
+        if append.store.on()
+            || append.store.void()
+            || self.draining
+            || self.pending_sweep()?.is_some()
+        {
             return Ok(false);
         }
-        let step = yo.store.withdraw(self, STEP, &mut |s| yo.at(s));
-        yo.moved.set(!matches!(step, Ok(false)));
+        let step = append.store.withdraw(self, STEP, &mut |s| append.at(s));
+        append.moved.set(!matches!(step, Ok(false)));
         if step? {
             return Ok(true);
         }
-        if yo.store.is_empty() {
-            yo.at("empty");
-            yo.store.end_for_good()?;
-            yo.at("void");
-            append::lock(yo.store.path().parent().expect("in a data dir"), false)?;
-            yo.store.set_void();
-            tracing::info!("yo.db is empty: its rows are in stray.db again");
+        if append.store.is_empty() {
+            append.at("empty");
+            append.store.end_for_good()?;
+            append.at("void");
+            append::lock(append.store.path().parent().expect("in a data dir"), false)?;
+            append.store.set_void();
+            tracing::info!("append.db is empty: its rows are in stray.db again");
         }
         Ok(false)
     }
     /// Whether rows went to `stray.db` since this was asked: copies they owe wait there now, in either lane.
     pub fn moved(&self) -> bool {
-        self.yo.as_ref().is_some_and(|yo| yo.moved.take())
+        self.append
+            .as_ref()
+            .is_some_and(|append| append.moved.take())
     }
     /// What still waits for a commit to go along with, at a stop.
-    pub fn flush_yo(&self) -> Result<()> {
-        while let Some(yo) = &self.yo
-            && yo.store.flush(true)?
+    pub fn flush_append(&self) -> Result<()> {
+        while let Some(append) = &self.append
+            && append.store.flush(true)?
         {}
         Ok(())
     }
 
     pub fn lookup(&self, id: &str) -> Result<Option<Record>> {
-        // This way round: a row goes from `yo.db` to `stray.db` only.
-        if let Some((yo, _)) = self.of_yo(id)
-            && let Some(record) = yo.reader.lookup(id)?
+        // This way round: a row goes from `append.db` to `stray.db` only.
+        if let Some((append, _)) = self.appended(id)
+            && let Some(record) = append.reader.lookup(id)?
         {
             return Ok(Some(record));
         }
         self.lookup_old(id)
     }
     pub fn node_addresses(&self, id: &str) -> Result<Option<Vec<String>>> {
-        if let Some((yo, id)) = self.of_yo(id)
-            && let Some(names) = yo.store.addresses(id)
+        if let Some((append, id)) = self.appended(id)
+            && let Some(names) = append.store.addresses(id)
         {
             return Ok(Some(names));
         }
         self.node_addresses_old(id)
     }
     pub fn copy_status(&self, id: &str, deleted: Option<i64>) -> Result<Option<CopyAck>> {
-        if let Some((yo, _)) = self.of_yo(id)
-            && let Some(ack) = yo.store.copy_status(id, deleted)
+        if let Some((append, _)) = self.appended(id)
+            && let Some(ack) = append.store.copy_status(id, deleted)
         {
             return Ok(Some(ack));
         }
@@ -730,8 +741,8 @@ impl Target {
     ) -> Result<(Vec<(i64, Record)>, bool)> {
         let after = after.into();
         let (rows, more) = self.batch_page_old(after.old, limit, lane)?;
-        match &self.yo {
-            Some(yo) if rows.is_empty() => yo.reader.batch_page(after.yo, limit, lane),
+        match &self.append {
+            Some(append) if rows.is_empty() => append.reader.batch_page(after.append, limit, lane),
             Some(_) => Ok((rows, true)),
             None => Ok((rows, more)),
         }
@@ -744,24 +755,26 @@ impl Target {
     ) -> Result<Vec<Placed>> {
         let (after, through) = (after.into(), through.into());
         let rows = self.placements_old(after.old, through.old, limit)?;
-        Ok(match &self.yo {
-            Some(yo) if rows.is_empty() => yo.store.placements(after.yo, through.yo, limit),
+        Ok(match &self.append {
+            Some(append) if rows.is_empty() => {
+                append.store.placements(after.append, through.append, limit)
+            }
             _ => rows,
         })
     }
     pub fn left_over(&self, after: impl Into<Cursor>, limit: usize) -> Result<Vec<(i64, Record)>> {
         let after = after.into();
         let rows = self.left_over_old(after.old, limit)?;
-        match &self.yo {
-            Some(yo) if rows.is_empty() => yo.reader.left_over(after.yo, limit),
+        match &self.append {
+            Some(append) if rows.is_empty() => append.reader.left_over(after.append, limit),
             _ => Ok(rows),
         }
     }
     pub fn pending_slots(&self, slots: &[i64], lane: Lane) -> Result<Vec<(i64, Record)>> {
         let (old, ours) = split(slots);
         let mut rows = self.pending_slots_old(&old, lane)?;
-        if let Some(yo) = &self.yo {
-            rows.extend(yo.reader.pending_slots(&ours, lane)?);
+        if let Some(append) = &self.append {
+            rows.extend(append.reader.pending_slots(&ours, lane)?);
         }
         Ok(rows)
     }
@@ -769,7 +782,10 @@ impl Target {
     pub fn last(&self) -> Result<Cursor> {
         Ok(Cursor {
             old: self.last_slot()?,
-            yo: self.yo.as_ref().map_or(0, |yo| yo.store.last_slot()),
+            append: self
+                .append
+                .as_ref()
+                .map_or(0, |append| append.store.last_slot()),
         })
     }
     /// Where the readers of a lane begin again: the lowest slots put into it again since the last time.
@@ -780,19 +796,19 @@ impl Target {
         };
         Cursor {
             old: take(&self.dirty),
-            yo: self
-                .yo
+            append: self
+                .append
                 .as_ref()
-                .map_or(i64::MAX, |yo| take(yo.store.dirty())),
+                .map_or(i64::MAX, |append| take(append.store.dirty())),
         }
     }
 
     pub fn queue_slots(&mut self, slots: &[i64]) -> Result<()> {
         let (old, ours) = split(slots);
-        if let Some(yo) = &self.yo
+        if let Some(append) = &self.append
             && !ours.is_empty()
         {
-            yo.store.queue_slots(&ours)?;
+            append.store.queue_slots(&ours)?;
         }
         if old.is_empty() {
             return Ok(());
@@ -815,12 +831,17 @@ impl Target {
                 return Ok(last);
             }
         }
-        let Some(yo) = self.yo.as_ref().filter(|_| after.yo < through.yo) else {
+        let Some(append) = self
+            .append
+            .as_ref()
+            .filter(|_| after.append < through.append)
+        else {
             return Ok(None);
         };
-        let last = yo
-            .store
-            .queue_repair(peer, after.yo, through.yo, limit, delta, audit)?;
+        let last =
+            append
+                .store
+                .queue_repair(peer, after.append, through.append, limit, delta, audit)?;
         if let Some(slot) = last {
             // After the work itself: one that lags costs another check.
             self.db
@@ -833,25 +854,25 @@ impl Target {
     /// Which scan of the saved sweep, and how far.
     pub fn sweep_at(&self) -> Result<(usize, Cursor)> {
         let (scan, old) = self.sweep_cursor()?;
-        let yo = self
+        let append = self
             .db
             .query_row("SELECT slot FROM __murm_sweep WHERE id=2", [], |r| r.get(0))
             .optional()
             .map_err(err)?
             .unwrap_or(0);
-        Ok((scan, Cursor { old, yo }))
+        Ok((scan, Cursor { old, append }))
     }
     pub fn complete_parity(
         &self,
         lane: Lane,
         records: impl Iterator<Item = ParityCompletion>,
     ) -> Result<()> {
-        let Some(yo) = &self.yo else {
+        let Some(append) = &self.append else {
             return self.complete_parity_old(lane, records);
         };
-        let (old, ours): (Vec<_>, Vec<_>) = records.partition(|c| c.slot <= YO_SLOTS);
+        let (old, ours): (Vec<_>, Vec<_>) = records.partition(|c| c.slot <= APPEND_SLOTS);
         // Each for itself: what is stale in one store holds up nothing in the other.
-        let done = yo.store.complete_parity(lane, ours.into_iter());
+        let done = append.store.complete_parity(lane, ours.into_iter());
         if !old.is_empty() {
             self.complete_parity_old(lane, old.into_iter())?;
         }
@@ -859,33 +880,37 @@ impl Target {
     }
     pub fn wake_homes(&self, ready: impl Fn(u64) -> bool, limit: usize) -> Result<usize> {
         let n = self.wake_homes_old(&ready, limit)?;
-        match &self.yo {
-            Some(yo) if n == 0 => yo.store.wake_homes(ready, limit),
+        match &self.append {
+            Some(append) if n == 0 => append.store.wake_homes(ready, limit),
             _ => Ok(n),
         }
     }
     pub fn clear_copy_work(&self) -> Result<()> {
-        if let Some(yo) = &self.yo {
-            yo.store.clear_copy_work()?;
+        if let Some(append) = &self.append {
+            append.store.clear_copy_work()?;
         }
         self.clear_copy_work_old()
     }
-    /// These members got out of reach: up to which slot of `stray.db` rows may wait for them. For `yo.db` it is noted
-    /// there (`yo_grace`): a version before it would take a slot of it for one of `stray.db`.
+    /// These members got out of reach: up to which slot of `stray.db` rows may wait for them. For `append.db` it is
+    /// noted there (`append_grace`): a version before it would take a slot of it for one of `stray.db`.
     pub fn begin_grace(&self, peers: &[u64]) -> Result<i64> {
-        if let Some(yo) = &self.yo {
-            yo.store.set_grace(peers)?;
+        if let Some(append) = &self.append {
+            append.store.set_grace(peers)?;
         }
         self.last_slot()
     }
-    pub fn yo_grace(&self) -> BTreeMap<u64, i64> {
-        self.yo
+    pub fn append_grace(&self) -> BTreeMap<u64, i64> {
+        self.append
             .as_ref()
-            .map_or_else(Default::default, |yo| yo.store.grace())
+            .map_or_else(Default::default, |append| append.store.grace())
     }
     #[cfg(test)]
     pub fn spread_len(&self) -> Result<u64> {
-        Ok(self.spread_len_old()? + self.yo.as_ref().map_or(0, |yo| yo.store.waiting()))
+        Ok(self.spread_len_old()?
+            + self
+                .append
+                .as_ref()
+                .map_or(0, |append| append.store.waiting()))
     }
 
     pub(super) fn discard_version(
@@ -911,17 +936,17 @@ impl Target {
                 )
                 .map_err(err)?;
         }
-        let Some((yo, own)) = self.of_yo(id) else {
+        let Some((append, own)) = self.appended(id) else {
             return self.discard_old(id, deleted, release, expected);
         };
-        if yo.store.halfway(own) {
-            yo.store.arrive(self)?;
+        if append.store.halfway(own) {
+            append.store.arrive(self)?;
         }
-        if !yo.store.knows(own) {
-            // A deletion that comes back with a power cut would end a row that `yo.db` took since, here and with all its
-            // other holders.
-            let last = deleted.is_some() && yo.store.on();
-            return yo.store.let_go_there(own, || {
+        if !append.store.knows(own) {
+            // A deletion that comes back with a power cut would end a row that `append.db` took since, here and with
+            // all its other holders.
+            let last = deleted.is_some() && append.store.on();
+            return append.store.let_go_there(own, || {
                 self.synced(last)?;
                 let done = self.discard_old(id, deleted, release, expected);
                 self.synced(false)?;
@@ -930,22 +955,22 @@ impl Target {
             });
         }
         if release {
-            yo.store.may_release(own, self.draining)?;
-            // There before it is gone here: a start lets go of what is released (`open_yo`).
+            append.store.may_release(own, self.draining)?;
+            // There before it is gone here: a start lets go of what is released (`open_append`).
             self.synced(true)?;
             let noted = self
                 .db
                 .execute("INSERT OR IGNORE INTO __murm_released VALUES(?)", [id]);
             self.synced(false)?;
             noted.map_err(err)?;
-            yo.at("noted as released");
+            append.at("noted as released");
         }
         let expected = expected
             .as_ref()
             .map(|(slot, lane, known)| (*slot, *lane, known));
-        if yo
+        if append
             .store
-            .discard(own, deleted, expected, &mut |s| yo.at(s))?
+            .discard(own, deleted, expected, &mut |s| append.at(s))?
             && deleted.is_none()
         {
             self.events
@@ -957,37 +982,43 @@ impl Target {
     /// Handing over to the mesh: what is done (up to there in each store) and how many rows nobody could take.
     pub fn handover_at(&self) -> Result<(Cursor, u64)> {
         let (old, failed) = self.handover()?;
-        let yo = self.yo.as_ref().map_or(0, |yo| yo.store.handover().0);
-        Ok((Cursor { old, yo }, failed))
+        let append = self
+            .append
+            .as_ref()
+            .map_or(0, |append| append.store.handover().0);
+        Ok((Cursor { old, append }, failed))
     }
     /// Done up to `at`, except the rows at `left`, which no member keeps yet. `failed` counts for both stores.
     pub fn set_handover(&self, at: impl Into<Cursor>, failed: u64, left: &[i64]) -> Result<()> {
         let at = at.into();
         let (old, ours) = split(left);
-        if let Some(yo) = &self.yo
-            && (yo.store.handover().0 != at.yo || !ours.is_empty())
+        if let Some(append) = &self.append
+            && (append.store.handover().0 != at.append || !ours.is_empty())
         {
-            yo.store.set_handover(at.yo, 0, &ours)?;
+            append.store.set_handover(at.append, 0, &ours)?;
         }
         self.set_handover_old(at.old, failed, &old)
     }
     pub fn handed(&self, slots: &[i64], failed: u64) -> Result<()> {
         let (old, ours) = split(slots);
-        if let Some(yo) = &self.yo
+        if let Some(append) = &self.append
             && !ours.is_empty()
         {
-            yo.store.handed(&ours, 0)?;
+            append.store.handed(&ours, 0)?;
         }
         self.handed_old(&old, failed)
     }
     pub fn not_handed_over(&self) -> Result<u64> {
-        let ours = self.yo.as_ref().map_or(0, |yo| yo.store.not_handed_over());
+        let ours = self
+            .append
+            .as_ref()
+            .map_or(0, |append| append.store.not_handed_over());
         Ok(self.not_handed_over_old()? + ours)
     }
     pub fn reset_handover(&self, at: impl Into<Cursor>) -> Result<()> {
         let at = at.into();
-        if let Some(yo) = &self.yo {
-            yo.store.reset_handover(at.yo)?;
+        if let Some(append) = &self.append {
+            append.store.reset_handover(at.append)?;
         }
         self.reset_handover_old(at.old)
     }
@@ -995,38 +1026,45 @@ impl Target {
     pub fn leave_at(&self) -> Result<Cursor> {
         Ok(Cursor {
             old: self.leave_slot()?,
-            yo: self.yo.as_ref().map_or(0, |yo| yo.store.leave_slot()),
+            append: self
+                .append
+                .as_ref()
+                .map_or(0, |append| append.store.leave_slot()),
         })
     }
     /// A leave got to this slot in its store.
     pub fn set_leave(&self, slot: i64) -> Result<()> {
-        match &self.yo {
-            Some(yo) if slot > YO_SLOTS => yo.store.set_leave(slot),
+        match &self.append {
+            Some(append) if slot > APPEND_SLOTS => append.store.set_leave(slot),
             _ => self.set_leave_old(slot),
         }
     }
     pub fn clear_leave(&self) -> Result<()> {
-        if let Some(yo) = &self.yo {
-            yo.store.set_leave(0)?;
+        if let Some(append) = &self.append {
+            append.store.set_leave(0)?;
         }
         self.clear_leave_old()
     }
     pub fn left_to_drain(&self) -> Result<u64> {
-        let ours = self.yo.as_ref().map_or(0, |yo| yo.store.left_to_drain());
+        let ours = self
+            .append
+            .as_ref()
+            .map_or(0, |append| append.store.left_to_drain());
         Ok(self.left_to_drain_old()? + ours)
     }
 
-    /// Whether deletions of `stray.db` have to stay for now: `yo.db` still says of some rows that they went there, and
-    /// a start would give one again of which nothing is left.
+    /// Whether deletions of `stray.db` have to stay for now: `append.db` still says of some rows that they went there,
+    /// and a start would give one again of which nothing is left.
     pub(super) fn keeps_tombs(&self) -> bool {
-        self.yo.as_ref().is_some_and(|yo| {
-            yo.store.unsettled() || (!yo.store.on() && !yo.store.void() && !yo.store.is_empty())
+        self.append.as_ref().is_some_and(|append| {
+            append.store.unsettled()
+                || (!append.store.on() && !append.store.void() && !append.store.is_empty())
         })
     }
-    /// The deletions of `yo.db` that may go now that every copy was seen: made before this. The times there stay as
+    /// The deletions of `append.db` that may go now that every copy was seen: made before this. The times there stay as
     /// they were when a clock jumps. So one that jumped after a deletion makes it look older than it is, and that much
     /// longer everything up to then waits.
-    pub(super) fn yo_cutoff(&self, cutoff: i64) -> Result<i64> {
+    pub(super) fn append_cutoff(&self, cutoff: i64) -> Result<i64> {
         let (mut before, mut jumped) = (cutoff, 0);
         for (at, jump) in self.clock_jumps()? {
             jumped += jump;
@@ -1038,14 +1076,14 @@ impl Target {
     }
     /// One step of the expiry `expire` began. True while there is more.
     pub fn expire_more(&mut self) -> Result<bool> {
-        let (Some(yo), Some(before)) = (&self.yo, self.yo_expires) else {
+        let (Some(append), Some(before)) = (&self.append, self.append_expires) else {
             return Ok(false);
         };
-        let (_, more) = yo
+        let (_, more) = append
             .store
-            .expire(before, self.draining, STEP, &mut |s| yo.at(s))?;
+            .expire(before, self.draining, STEP, &mut |s| append.at(s))?;
         if !more {
-            self.yo_expires = None;
+            self.append_expires = None;
         }
         Ok(more)
     }

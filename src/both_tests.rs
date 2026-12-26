@@ -4,14 +4,14 @@ use crate::node::as_oy::{COLLECT, TABLES};
 use tokio::sync::oneshot;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, from_node TEXT, to_node TEXT, device TEXT, received_at INTEGER, envelope TEXT)";
-fn open(dir: &Path, state: YoStore) -> Target {
+fn open(dir: &Path, state: AppendStore) -> Target {
     try_open(dir, state).unwrap()
 }
-fn try_open(dir: &Path, state: YoStore) -> Result<Target> {
+fn try_open(dir: &Path, state: AppendStore) -> Result<Target> {
     open_as(dir, state, testing::as_oy())
 }
 /// `collects`: deletes are collected, and the table has Oy's indexes.
-fn open_as(dir: &Path, state: YoStore, collects: bool) -> Result<Target> {
+fn open_as(dir: &Path, state: AppendStore, collects: bool) -> Result<Target> {
     let schema = if collects { TABLES[0].1 } else { SCHEMA };
     let table = crate::Table::Stray {
         schema: Some(schema.into()),
@@ -21,7 +21,7 @@ fn open_as(dir: &Path, state: YoStore, collects: bool) -> Result<Target> {
     let collected = collects.then(|| ("message".to_owned(), COLLECT));
     let collected = collected.into_iter().collect();
     let mut t = Target::open_collecting(dir.into(), &tables, &collected, Events::default())?;
-    t.open_yo(dir, state)?;
+    t.open_append(dir, state)?;
     Ok(t)
 }
 fn value(n: u64) -> String {
@@ -53,7 +53,7 @@ fn gone(mut r: Record, at: i64) -> Record {
     r
 }
 type Answers = Vec<Result<CopyAck>>;
-/// Batches of rows of `stray.db` alone that one of `yo.db` waited behind.
+/// Batches of rows of `stray.db` alone that one of `append.db` waited behind.
 static BEHIND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Some in the batch, the others while it is written: as they come to a node.
 fn write_owing(t: &Target, rows: Vec<(Record, Debt)>) -> Answers {
@@ -78,7 +78,7 @@ fn write_owing(t: &Target, rows: Vec<(Record, Debt)>) -> Answers {
     let mut all: std::collections::VecDeque<Write> =
         first.split_off(first.len().min(1 + many)).into();
     let own = |w: &Write| append::own(&w.record.row.id).is_some();
-    if t.yo.is_some() && !first.iter().any(own) && all.iter().any(own) {
+    if t.append.is_some() && !first.iter().any(own) && all.iter().any(own) {
         BEHIND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     // Behind a refused write nothing is taken along: it goes with the next batch.
@@ -109,11 +109,11 @@ fn ids(rows: &[(i64, Record)]) -> Vec<&str> {
 fn seen(t: &Target, dir: &Path) -> Vec<(String, String, String, String, i64, String)> {
     let path = dir.join("stray.db");
     let db = Connection::open(&path).unwrap();
-    if let Some(store) = t.yo_store() {
+    if let Some(store) = t.append_store() {
         store.attach(&db, &path).unwrap();
     }
     // Of `stray.db` alone the application leaves out what waits to be collected.
-    let live = match t.yo_store() {
+    let live = match t.append_store() {
         Some(_) => "",
         None => {
             "WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.id='message'||char(0)||message.id AND r.deleted IS NOT NULL)"
@@ -139,14 +139,14 @@ fn seen(t: &Target, dir: &Path) -> Vec<(String, String, String, String, i64, Str
         .unwrap()
 }
 fn all_back(t: &Target) {
-    while !t.yo.as_ref().unwrap().store.void() {
+    while !t.append.as_ref().unwrap().store.void() {
         t.tend();
-        assert!(t.yo.as_ref().unwrap().told.borrow().is_empty());
+        assert!(t.append.as_ref().unwrap().told.borrow().is_empty());
     }
 }
 
-/// The same writes for one with `stray.db` alone and one whose rows go to `yo.db`, stay there, and go back, with starts
-/// in between: the same answers, rows and records.
+/// The same writes for one with `stray.db` alone and one whose rows go to `append.db`, stay there, and go back, with
+/// starts in between: the same answers, rows and records.
 #[test]
 fn both_stores_answer_as_one_does() {
     let mut there_and_here = [0; 2];
@@ -161,7 +161,7 @@ fn both_stores_answer_as_one_does() {
         all.sort_by(|a, b| a.id.cmp(&b.id));
         all
     };
-    let seeds = std::env::var("YO_SEEDS").map_or(30, |n| n.parse().unwrap());
+    let seeds = std::env::var("MURM_SEEDS").map_or(30, |n| n.parse().unwrap());
     for seed in 1..=seeds {
         let mut state: u64 = seed * 7_919;
         let mut below = |n: u64| {
@@ -171,8 +171,8 @@ fn both_stores_answer_as_one_does() {
             state % n
         };
         let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let mut old = open(one.path(), YoStore::Off);
-        let mut new = open(two.path(), YoStore::On);
+        let mut old = open(one.path(), AppendStore::Off);
+        let mut new = open(two.path(), AppendStore::On);
         let mut old_events = old.events.subscribe("message");
         let mut new_events = new.events.subscribe("message");
         for round in 0..60 {
@@ -188,7 +188,7 @@ fn both_stores_answer_as_one_does() {
                 let mut r = row(name, n);
                 match below(12) {
                     0 => r.row.value = value(n + 1),
-                    // Not as `yo.db` keeps it, and to `stray.db` just another row.
+                    // Not as `append.db` keeps it, and to `stray.db` just another row.
                     1 => r.row.value = r.row.value.replace("\"device\":\"0", "\"device\":\"X"),
                     2 => r.aliases.clear(),
                     3 => (r.has_nodes, r.addr, r.aliases) = (false, r.row.id.clone(), vec![]),
@@ -223,8 +223,9 @@ fn both_stores_answer_as_one_does() {
             silent += n - events.len();
             match below(8) {
                 0 => {
-                    let state = [YoStore::On, YoStore::Back, YoStore::Off][below(3) as usize];
-                    new.flush_yo().unwrap();
+                    let state =
+                        [AppendStore::On, AppendStore::Back, AppendStore::Off][below(3) as usize];
+                    new.flush_append().unwrap();
                     drop(new);
                     new = open(two.path(), state);
                     new_events = new.events.subscribe("message");
@@ -271,7 +272,9 @@ fn both_stores_answer_as_one_does() {
                     let has = |t: &Target| t.copy_status(&n, at).unwrap().is_some();
                     assert_eq!((has(&old), told(&old)), (has(&new), told(&new)), "{what}");
                 }
-                let place = new.yo_store().and_then(|s| Some(s.knows(append::own(&n)?)));
+                let place = new
+                    .append_store()
+                    .and_then(|s| Some(s.knows(append::own(&n)?)));
                 there_and_here[usize::from(place == Some(true))] += 1;
             }
             // Each owed by one is owed by the other.
@@ -310,16 +313,16 @@ fn both_stores_answer_as_one_does() {
     assert!(behind > seeds as usize, "{behind} waited");
 }
 
-/// Rows of `yo.db`, then one of `stray.db`: behind every slot of the first. The test for each who keeps a place that it
-/// finds it, and that one place for both would not (`Cursor::from`).
+/// Rows of `append.db`, then one of `stray.db`: behind every slot of the first. The test for each who keeps a place
+/// that it finds it, and that one place for both would not (`Cursor::from`).
 fn a_row_behind(t: &Target) {
     stored(t, (0..6).map(|n| row(n, n)).collect());
-    assert_eq!(t.yo_store().unwrap().counts().0, 6);
+    assert_eq!(t.append_store().unwrap().counts().0, 6);
 }
 #[test]
 fn a_leave_finds_what_came_to_stray_db_behind_its_place() {
     let dir = tempfile::tempdir().unwrap();
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     a_row_behind(&t);
     let mut last = 0;
     loop {
@@ -331,7 +334,7 @@ fn a_leave_finds_what_came_to_stray_db_behind_its_place() {
     assert_eq!(t.left_to_drain().unwrap(), 0);
     stored(&t, vec![row("odd", 9)]);
     drop(t);
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     assert_eq!(t.left_to_drain().unwrap(), 1);
     assert_eq!(
         ids(&t.batch(t.leave_at().unwrap(), 9, None).unwrap()),
@@ -347,7 +350,7 @@ fn a_leave_finds_what_came_to_stray_db_behind_its_place() {
 #[test]
 fn a_handover_and_what_it_left_over_have_a_place_in_each_store() {
     let dir = tempfile::tempdir().unwrap();
-    let mut t = open(dir.path(), YoStore::On);
+    let mut t = open(dir.path(), AppendStore::On);
     a_row_behind(&t);
     let page = t.batch(0, 9, None).unwrap();
     let (first, last) = (page[0].0, page[5].0);
@@ -358,7 +361,7 @@ fn a_handover_and_what_it_left_over_have_a_place_in_each_store() {
     stored(&t, vec![row("odd", 9), row("odd-too", 10)]);
     assert_eq!(t.not_handed_over().unwrap(), 5);
     drop(t);
-    t = open(dir.path(), YoStore::On);
+    t = open(dir.path(), AppendStore::On);
     let (mut at, failed) = t.handover_at().unwrap();
     assert_eq!(failed, 2);
     let page = t.batch(at, 9, None).unwrap();
@@ -394,13 +397,13 @@ fn a_handover_and_what_it_left_over_have_a_place_in_each_store() {
 #[test]
 fn a_saved_sweep_goes_on_in_each_store() {
     let dir = tempfile::tempdir().unwrap();
-    let mut t = open(dir.path(), YoStore::On);
+    let mut t = open(dir.path(), AppendStore::On);
     let check = |_: i64, _: &str, _: Option<&[String]>, _: &str| (Some(Vec::new()), None);
     stored(&t, vec![row("odd", 9), row("odd-too", 10)]);
     a_row_behind(&t);
     t.start_sweep(b"plan").unwrap();
     let through = t.last().unwrap();
-    // Two of `stray.db`, three of `yo.db`; then a start.
+    // Two of `stray.db`, three of `append.db`; then a start.
     let mut last = 0;
     for _ in 0..5 {
         let (_, at) = t.sweep_at().unwrap();
@@ -411,9 +414,15 @@ fn a_saved_sweep_goes_on_in_each_store() {
     }
     assert_eq!(t.spread_len().unwrap(), 5);
     drop(t);
-    let mut t = open(dir.path(), YoStore::On);
+    let mut t = open(dir.path(), AppendStore::On);
     let (_, at) = t.sweep_at().unwrap();
-    assert_eq!(at, Cursor { old: 2, yo: last });
+    assert_eq!(
+        at,
+        Cursor {
+            old: 2,
+            append: last
+        }
+    );
     while t.sweep_at().unwrap().1.before(&through) {
         let (_, at) = t.sweep_at().unwrap();
         t.queue_repair(None, at, through, 1, &check, false)
@@ -427,10 +436,10 @@ fn a_saved_sweep_goes_on_in_each_store() {
     t.save_repair_view(b"view").unwrap();
     t.start_sweep(b"next").unwrap();
     assert_eq!(t.sweep_at().unwrap(), (0, Cursor::default()));
-    // With the place of `yo.db` alone, two rows of `stray.db` would never be asked about.
+    // With the place of `append.db` alone, two rows of `stray.db` would never be asked about.
     t.clear_copy_work().unwrap();
     assert_eq!(
-        t.queue_repair(None, through.yo, through, 9, &check, false)
+        t.queue_repair(None, through.append, through, 9, &check, false)
             .unwrap(),
         None
     );
@@ -449,7 +458,7 @@ fn an_event_comes_once_also_when_the_row_moves() {
         all
     };
     {
-        let t = open(dir.path(), YoStore::On);
+        let t = open(dir.path(), AppendStore::On);
         events = t.events.subscribe("message");
         stored(&t, vec![row(1, 1), row(1, 1), row(2, 2), row("odd", 3)]);
         stored(
@@ -472,7 +481,7 @@ fn an_event_comes_once_also_when_the_row_moves() {
             ]
         );
     }
-    let t = open(dir.path(), YoStore::Back);
+    let t = open(dir.path(), AppendStore::Back);
     let mut events = t.events.subscribe("message");
     all_back(&t);
     assert_eq!(told(&mut events), []);
@@ -481,7 +490,7 @@ fn an_event_comes_once_also_when_the_row_moves() {
         told(&mut events),
         [("1".into(), false, 0), ("4".into(), true, 6)]
     );
-    let mut t = open(dir.path(), YoStore::On);
+    let mut t = open(dir.path(), AppendStore::On);
     let mut events = t.events.subscribe("message");
     stored(&t, vec![row(8, 8)]);
     t.discard(&id(8), None, false).unwrap();
@@ -494,7 +503,7 @@ fn an_event_comes_once_also_when_the_row_moves() {
 #[test]
 fn a_released_row_stays_away() {
     let dir = tempfile::tempdir().unwrap();
-    let mut t = open(dir.path(), YoStore::On);
+    let mut t = open(dir.path(), AppendStore::On);
     let owed = Debt {
         parity: true,
         dependencies: None,
@@ -515,14 +524,14 @@ fn a_released_row_stays_away() {
     t.db.execute("INSERT INTO __murm_released VALUES(?)", [id(1)])
         .unwrap();
     drop(t);
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     assert!(seen(&t, dir.path()).is_empty());
     assert!(matches!(
         t.copy_status(&id(1), None).unwrap(),
         Some(CopyAck::Released)
     ));
     drop(t);
-    let t = open(dir.path(), YoStore::Back);
+    let t = open(dir.path(), AppendStore::Back);
     all_back(&t);
     assert!(seen(&t, dir.path()).is_empty());
 }
@@ -530,14 +539,14 @@ fn a_released_row_stays_away() {
 #[test]
 fn a_copy_goes_only_in_the_version_that_was_handed_on() {
     let dir = tempfile::tempdir().unwrap();
-    let mut t = open(dir.path(), YoStore::On);
+    let mut t = open(dir.path(), AppendStore::On);
     let owed = || Debt {
         parity: true,
         dependencies: None,
     };
     write_owing(&t, vec![(row(1, 1), owed())]);
     let (slot, record) = t.batch(0, 1, Some(Lane::Fresh)).unwrap().pop().unwrap();
-    assert!(slot > YO_SLOTS);
+    assert!(slot > APPEND_SLOTS);
     write_owing(&t, vec![(gone(row(1, 1), 7), owed())]);
     t.discard_after_copy(slot, Lane::Fresh, &record)
         .unwrap_err();
@@ -547,16 +556,16 @@ fn a_copy_goes_only_in_the_version_that_was_handed_on() {
         .unwrap_err();
     t.discard_after_copy(slot, Lane::Fresh, &record).unwrap();
     drop(t);
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     assert!(t.lookup(&id(1)).unwrap().is_none() && t.last().unwrap() == Cursor::default());
 }
 
-/// A deletion of `yo.db` does not move with the clock: what jumped since counts against it.
+/// A deletion of `append.db` does not move with the clock: what jumped since counts against it.
 #[test]
 fn a_clock_set_forward_does_not_end_a_deletion_early() {
     let day = 86_400;
     let dir = tempfile::tempdir().unwrap();
-    let mut t = open(dir.path(), YoStore::On);
+    let mut t = open(dir.path(), AppendStore::On);
     let none = BTreeMap::new();
     t.note_members(&[1], &[1], &none).unwrap();
     // The first deleted before a jump of ten days: truly two hours old. The second older than a day by any clock.
@@ -576,7 +585,7 @@ fn a_clock_set_forward_does_not_end_a_deletion_early() {
     assert_eq!(known(&t), [true, false]);
     // As `stray.db` has it once it is there.
     drop(t);
-    let mut t = open(dir.path(), YoStore::Back);
+    let mut t = open(dir.path(), AppendStore::Back);
     all_back(&t);
     let moved = t.lookup(&id(1)).unwrap().unwrap().deleted.unwrap();
     assert_eq!(moved, at[0] + 10 * day);
@@ -588,18 +597,18 @@ fn a_clock_set_forward_does_not_end_a_deletion_early() {
 #[test]
 fn the_mark_is_there_before_the_first_row_and_until_the_last() {
     let dir = tempfile::tempdir().unwrap();
-    let (yo, mark) = (dir.path().join("yo.db"), dir.path().join(append::LOCK));
-    let files = |yes: bool| assert_eq!((yo.exists(), mark.exists()), (yes, yes));
-    drop(open(dir.path(), YoStore::Off));
+    let (append, mark) = (dir.path().join("append.db"), dir.path().join(append::LOCK));
+    let files = |yes: bool| assert_eq!((append.exists(), mark.exists()), (yes, yes));
+    drop(open(dir.path(), AppendStore::Off));
     files(false);
-    drop(open(dir.path(), YoStore::Back));
+    drop(open(dir.path(), AppendStore::Back));
     files(false);
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     files(true);
     stored(&t, vec![row(1, 1), gone(row(2, 2), 1_800_000_000)]);
     drop(t);
     // Not named any more, though rows are there: they go back, and none is lost.
-    let t = open(dir.path(), YoStore::Off);
+    let t = open(dir.path(), AppendStore::Off);
     files(true);
     assert_eq!(seen(&t, dir.path()).len(), 1);
     stored(&t, vec![row(3, 3)]);
@@ -608,32 +617,103 @@ fn the_mark_is_there_before_the_first_row_and_until_the_last() {
     assert!(!mark.exists());
     assert_eq!(seen(&t, dir.path()).len(), 2);
     drop(t);
-    // Meanwhile another version runs on `stray.db` alone: what it lets go of does not come back from `yo.db`.
+    // Meanwhile another version runs on `stray.db` alone: what it lets go of does not come back from `append.db`.
     let db = Connection::open(dir.path().join("stray.db")).unwrap();
     db.execute_batch("DELETE FROM records; DELETE FROM message")
         .unwrap();
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     files(true);
     assert!(seen(&t, dir.path()).is_empty() && t.last().unwrap() == Cursor::default());
     drop(t);
-    drop(open(dir.path(), YoStore::Back));
+    drop(open(dir.path(), AppendStore::Back));
     // One of a real backup.
     fs::write(&mark, "an Oy backup snapshot").unwrap();
-    for state in [YoStore::On, YoStore::Off] {
+    for state in [AppendStore::On, AppendStore::Off] {
         assert!(try_open(dir.path(), state).is_err());
     }
     assert_eq!(fs::read_to_string(&mark).unwrap(), "an Oy backup snapshot");
+}
+
+/// The store as 0.7.7 left it: the same file under its name, its tables of rows, and the text of its mark.
+fn as_0_7_7(dir: &Path) {
+    let db = Connection::open(dir.join("append.db")).unwrap();
+    let names: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'row_[0-9]*'")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .unwrap();
+    assert!(!names.is_empty());
+    for name in names {
+        let was = name.replace("row_", "yo_");
+        db.execute_batch(&format!("ALTER TABLE {name} RENAME TO {was}"))
+            .unwrap();
+    }
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    drop(db);
+    fs::rename(dir.join("append.db"), dir.join("yo.db")).unwrap();
+    append::remove(dir, "append.db").unwrap();
+    fs::write(dir.join(append::LOCK), append::EARLIER_TEXT).unwrap();
+}
+
+/// Rows in the file of 0.7.7: no start without them, whatever the state, nor an archive, and that version goes on with
+/// all it had. Once its store ended, what it left goes, also where it was killed before its mark went.
+#[test]
+fn a_store_of_0_7_7_that_holds_rows_is_refused_and_an_ended_one_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (earlier, mark) = (dir.path().join("yo.db"), dir.path().join(append::LOCK));
+    let t = open(dir.path(), AppendStore::On);
+    stored(
+        &t,
+        vec![row(1, 1), row(2, 2), gone(row(3, 3), 1_800_000_000)],
+    );
+    drop(t);
+    as_0_7_7(dir.path());
+    let was = fs::read(&earlier).unwrap();
+    for state in [AppendStore::Off, AppendStore::On, AppendStore::Back] {
+        let refused = try_open(dir.path(), state).err().unwrap();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            refused.to_string().contains("yo.db holds rows"),
+            "{refused}"
+        );
+    }
+    assert!(crate::check_append_store(dir.path()).is_err());
+    let refused = append::AppendRows::read(dir.path()).err().unwrap();
+    assert!(
+        refused.to_string().contains("yo.db holds rows"),
+        "{refused}"
+    );
+    // As it was, and known for no backup: the application lets it through to the refusal above.
+    assert!(fs::read(&earlier).unwrap() == was && !dir.path().join("append.db").exists());
+    assert_eq!(fs::read_to_string(&mark).unwrap(), append::EARLIER_TEXT);
+    assert!(append::holds(dir.path()) && !append::locks(dir.path()));
+
+    let db = Connection::open(&earlier).unwrap();
+    db.execute("INSERT INTO mark VALUES('void',1)", []).unwrap();
+    drop(db);
+    let none = append::AppendRows::read(dir.path()).unwrap();
+    let empty = Connection::open_in_memory().unwrap();
+    assert_eq!(none.into_copy(&empty).unwrap(), 0);
+    drop(none);
+    drop(open(dir.path(), AppendStore::Off));
+    assert!(!earlier.exists() && !mark.exists());
+    // The mark of this version is never the text 0.7.7 takes for its own: it would remove it, and start without the rows.
+    fs::write(&mark, append::EARLIER_TEXT).unwrap();
+    let t = open(dir.path(), AppendStore::On);
+    stored(&t, vec![row(4, 4)]);
+    assert!(append::locks(dir.path()));
+    assert_ne!(fs::read_to_string(&mark).unwrap(), append::EARLIER_TEXT);
 }
 
 /// A sweep under way, or a handover, goes through the rows: none moves past it.
 #[test]
 fn rows_go_back_only_while_nobody_goes_through_them() {
     let dir = tempfile::tempdir().unwrap();
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     a_row_behind(&t);
     drop(t);
-    let mut t = open(dir.path(), YoStore::Back);
-    let here = |t: &Target| t.yo_store().unwrap().counts().0;
+    let mut t = open(dir.path(), AppendStore::Back);
+    let here = |t: &Target| t.append_store().unwrap().counts().0;
     t.start_sweep(b"plan").unwrap();
     t.tend();
     assert_eq!((here(&t), t.there(1).unwrap()), (6, There::Nothing));
@@ -653,15 +733,15 @@ fn rows_go_back_only_while_nobody_goes_through_them() {
     assert!(!t.moved());
 }
 
-/// A commit of `yo.db` that fails: refused, nothing of it stays, and the next one works. What goes to `stray.db` is
+/// A commit of `append.db` that fails: refused, nothing of it stays, and the next one works. What goes to `stray.db` is
 /// stored all the same.
 #[test]
-fn a_write_yo_db_cannot_take_is_refused() {
+fn a_write_append_db_cannot_take_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     stored(&t, vec![row(1, 1)]);
     let mut events = t.events.subscribe("message");
-    let store = t.yo_store().unwrap();
+    let store = t.append_store().unwrap();
     for how in ["commit", "full"] {
         store.fail(Some(how));
         // Enough of them to need another page.
@@ -683,7 +763,7 @@ fn a_write_yo_db_cannot_take_is_refused() {
     stored(&t, (100..300).map(|n| row(n, n)).collect());
     let rows = seen(&t, dir.path());
     drop(t);
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     assert_eq!(seen(&t, dir.path()), rows);
     assert!(rows.iter().filter(|r| r.0 != "1").count() == 202);
 }
@@ -692,18 +772,18 @@ fn a_write_yo_db_cannot_take_is_refused() {
 #[test]
 fn what_went_back_and_was_let_go_of_stays_away() {
     let dir = tempfile::tempdir().unwrap();
-    drop(open(dir.path(), YoStore::On));
-    let mut t = open(dir.path(), YoStore::On);
+    drop(open(dir.path(), AppendStore::On));
+    let mut t = open(dir.path(), AppendStore::On);
     stored(&t, vec![row(1, 1), gone(row(2, 2), 7), row(3, 3)]);
     drop(t);
-    t = open(dir.path(), YoStore::Back);
+    t = open(dir.path(), AppendStore::Back);
     t.tend();
     assert_eq!(t.there(1).unwrap(), There::Row);
     t.discard(&id(1), None, false).unwrap();
     t.discard(&id(2), Some(7), false).unwrap();
     assert_eq!(seen(&t, dir.path()).len(), 1);
     drop(t);
-    let t = open(dir.path(), YoStore::Back);
+    let t = open(dir.path(), AppendStore::Back);
     assert_eq!(seen(&t, dir.path()).len(), 1);
     assert!(t.lookup(&id(1)).unwrap().is_none() && t.lookup(&id(2)).unwrap().is_none());
 }
@@ -712,13 +792,13 @@ fn what_went_back_and_was_let_go_of_stays_away() {
 /// one of an id never seen here.
 #[test]
 fn a_repeat_or_an_unknown_deletion_has_no_event() {
-    for state in [YoStore::Off, YoStore::On, YoStore::Back] {
+    for state in [AppendStore::Off, AppendStore::On, AppendStore::Back] {
         let dir = tempfile::tempdir().unwrap();
-        // The same rows in `yo.db` first, with the last state.
+        // The same rows in `append.db` first, with the last state.
         let t = open(
             dir.path(),
-            if state == YoStore::Back {
-                YoStore::On
+            if state == AppendStore::Back {
+                AppendStore::On
             } else {
                 state
             },
@@ -788,7 +868,7 @@ fn behind(t: &Target, first: Record, waiting: Vec<Record>) {
 #[test]
 fn what_waits_behind_rows_of_stray_db_goes_to_its_own_store() {
     let dir = tempfile::tempdir().unwrap();
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     stored(&t, vec![row(1, 1), row(2, 2)]);
     let mut events = t.events.subscribe("message");
     let ids = || -> Vec<String> { seen(&t, dir.path()).into_iter().map(|r| r.0).collect() };
@@ -798,7 +878,7 @@ fn what_waits_behind_rows_of_stray_db_goes_to_its_own_store() {
         vec![row(1, 1), row("odd-2", 10), row(3, 3)],
     );
     assert_eq!(ids(), ["1", "2", "3", "odd-1", "odd-2"]);
-    assert_eq!(t.yo_store().unwrap().counts().0, 3);
+    assert_eq!(t.append_store().unwrap().counts().0, 3);
     behind(
         &t,
         row("odd-3", 11),
@@ -840,7 +920,7 @@ fn a_deletion_behind_rows_of_stray_db_holds() {
     let mut shown = Vec::new();
     for expires in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let mut t = open(dir.path(), YoStore::On);
+        let mut t = open(dir.path(), AppendStore::On);
         stored(&t, vec![row(1, 1), row(2, 2)]);
         behind(&t, row("odd-1", 9), vec![gone(row(2, 2), 7)]);
         let mut look = |t: &Target, when: &str| {
@@ -859,42 +939,42 @@ fn a_deletion_behind_rows_of_stray_db_holds() {
             );
             look(&t, "its tombstone expired");
         }
-        t.flush_yo().unwrap();
+        t.flush_append().unwrap();
         drop(t);
         let when = if expires {
             "expired, and a start"
         } else {
             "a start"
         };
-        look(&open(dir.path(), YoStore::On), when);
+        look(&open(dir.path(), AppendStore::On), when);
     }
     assert!(shown.is_empty(), "deleted and there: {shown:#?}");
 }
 /// Ids in both stores, as a write past the choice of the store left them: a start settles each to one row or none, the
-/// deletion of either before a row, and the row of `stray.db` before that of `yo.db`. So it stays, whichever way the table
-/// goes from there.
+/// deletion of either before a row, and the row of `stray.db` before that of `append.db`. So it stays, whichever way
+/// the table goes from there.
 #[test]
 fn what_lies_in_both_stores_settles_to_one() {
-    for state in [YoStore::On, YoStore::Back] {
+    for state in [AppendStore::On, AppendStore::Back] {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mut elsewhere = row(5, 5);
         elsewhere.aliases.clear();
-        let yo = open(a.path(), YoStore::On);
-        stored(&yo, [1, 2, 3, 4, 5, 7].map(|n| row(n, n)).into());
-        stored(&yo, vec![gone(row(4, 4), 7), gone(row(7, 7), 7)]);
-        assert_eq!(yo.yo_store().unwrap().counts().0, 4);
+        let append = open(a.path(), AppendStore::On);
+        stored(&append, [1, 2, 3, 4, 5, 7].map(|n| row(n, n)).into());
+        stored(&append, vec![gone(row(4, 4), 7), gone(row(7, 7), 7)]);
+        assert_eq!(append.append_store().unwrap().counts().0, 4);
         // Only here it is known that node 2 still has to hear of this deletion.
-        yo.clear_copy_work().unwrap();
+        append.clear_copy_work().unwrap();
         let debt = Debt {
             parity: true,
             dependencies: Some((vec![], vec![2])),
         };
-        for a in write_owing(&yo, vec![(gone(row(4, 4), 7), debt)]) {
+        for a in write_owing(&append, vec![(gone(row(4, 4), 7), debt)]) {
             a.unwrap().require_stored().unwrap();
         }
-        yo.flush_yo().unwrap();
-        drop(yo);
-        let stray = open(b.path(), YoStore::Off);
+        append.flush_append().unwrap();
+        drop(append);
+        let stray = open(b.path(), AppendStore::Off);
         stored(
             &stray,
             vec![row(1, 1), row(2, 2), row(4, 4), elsewhere.clone()],
@@ -904,7 +984,7 @@ fn what_lies_in_both_stores_settles_to_one() {
         stray.clear_copy_work().unwrap();
         drop(stray);
         for end in ["", "-wal"] {
-            let name = format!("yo.db{end}");
+            let name = format!("append.db{end}");
             if a.path().join(&name).exists() {
                 fs::copy(a.path().join(&name), b.path().join(&name)).unwrap();
             }
@@ -941,12 +1021,12 @@ fn what_lies_in_both_stores_settles_to_one() {
         drop(t);
         t = open(b.path(), state);
         check(&t, true, "after a second one");
-        if state == YoStore::Back {
+        if state == AppendStore::Back {
             all_back(&t);
             check(&t, true, "all in stray.db");
             drop(t);
-            t = open(b.path(), YoStore::Off);
-            check(&t, true, "without yo.db");
+            t = open(b.path(), AppendStore::Off);
+            check(&t, true, "without append.db");
         }
         // What went to `stray.db` is noted here for a while, and until then no deletion there may go.
         let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -957,7 +1037,7 @@ fn what_lies_in_both_stores_settles_to_one() {
         }
         expire_all(&mut t);
         check(&t, false, "their tombstones expired");
-        t.flush_yo().unwrap();
+        t.flush_append().unwrap();
         drop(t);
         check(&open(b.path(), state), false, "a start after that");
     }
@@ -965,10 +1045,10 @@ fn what_lies_in_both_stores_settles_to_one() {
 /// The next way past the choice of the store does not stay unseen.
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "whose id yo.db has")]
+#[should_panic(expected = "whose id append.db has")]
 fn a_write_for_the_wrong_store_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     stored(&t, vec![row(1, 1)]);
     let (reply, _answer) = oneshot::channel();
     let write = Write {
@@ -999,7 +1079,7 @@ fn halves(dir: &Path) -> Vec<String> {
 fn holder(t: &Target, dir: &Path) -> Connection {
     let path = dir.join("stray.db");
     let db = Connection::open(&path).unwrap();
-    t.yo_store().unwrap().attach(&db, &path).unwrap();
+    t.append_store().unwrap().attach(&db, &path).unwrap();
     db
 }
 fn ids_in(db: &Connection) -> Vec<String> {
@@ -1039,8 +1119,8 @@ fn image(from: &Path, to: &Path) {
     for file in [
         "stray.db",
         "stray.db-wal",
-        "yo.db",
-        "yo.db-wal",
+        "append.db",
+        "append.db-wal",
         append::LOCK,
     ] {
         if from.join(file).exists() {
@@ -1055,8 +1135,8 @@ enum Held {
     AfterIt,
 }
 
-/// An id deleted in `yo.db` comes again: refused while its deletion holds, and taken after that, before and after each step
-/// that cleans up. No step takes the new row for the old one, nor does a start after a crash at any of them.
+/// An id deleted in `append.db` comes again: refused while its deletion holds, and taken after that, before and after
+/// each step that cleans up. No step takes the new row for the old one, nor does a start after a crash at any of them.
 #[test]
 fn a_deleted_id_comes_again_between_the_steps_that_clean_up() {
     use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering::SeqCst};
@@ -1067,20 +1147,20 @@ fn a_deleted_id_comes_again_between_the_steps_that_clean_up() {
             let root = tempfile::tempdir().unwrap();
             let dir = root.path().join("live");
             fs::create_dir(&dir).unwrap();
-            let mut t = open(&dir, YoStore::On);
+            let mut t = open(&dir, AppendStore::On);
             // So that its segment gives the other one away.
             stored(&t, [1, 8].map(|n| row(n, n)).into());
-            t.yo_store().unwrap().close_segment();
+            t.append_store().unwrap().close_segment();
             stored(&t, [2, 3, 4].map(|n| row(n, n)).into());
             let reader = holder(&t, &dir);
             if held == Held::BeforeItsDeletion {
-                reader.execute_batch("SELECT yo_hold()").unwrap();
+                reader.execute_batch("SELECT append_hold()").unwrap();
             }
             stored(&t, vec![gone(row(1, 1), 7)]);
             if held == Held::AfterIt {
-                reader.execute_batch("SELECT yo_hold()").unwrap();
+                reader.execute_batch("SELECT append_hold()").unwrap();
             }
-            t.yo_store().unwrap().close_segment();
+            t.append_store().unwrap().close_segment();
             stored(&t, vec![row(5, 5)]);
             let images = Arc::new(Mutex::new(Vec::new()));
             let there = Arc::new(AtomicBool::new(false));
@@ -1106,10 +1186,10 @@ fn a_deleted_id_comes_again_between_the_steps_that_clean_up() {
             if held == Held::BeforeItsDeletion {
                 // Whoever stands before the deletion reads the row still, and until then the deletion stays.
                 expire_all(&mut t);
-                assert!(t.yo_store().unwrap().gone(1), "{what}");
+                assert!(t.append_store().unwrap().gone(1), "{what}");
                 refused(&t);
                 assert_eq!(ids_in(&reader), ["1", "2", "3", "4", "8"], "{what}");
-                reader.execute_batch("SELECT yo_let_go()").unwrap();
+                reader.execute_batch("SELECT append_let_go()").unwrap();
             }
             t.clear_copy_work().unwrap();
             for _ in 0..before / 2 {
@@ -1117,10 +1197,10 @@ fn a_deleted_id_comes_again_between_the_steps_that_clean_up() {
             }
             refused(&t);
             expire_all(&mut t);
-            assert!(!t.yo_store().unwrap().gone(1), "{what}");
+            assert!(!t.append_store().unwrap().gone(1), "{what}");
             once(&t, &dir, false, false, &what);
             for _ in 0..before {
-                t.yo_store().unwrap().close_segment();
+                t.append_store().unwrap().close_segment();
                 t.tend();
             }
             // On the disk with the first step after it.
@@ -1129,14 +1209,14 @@ fn a_deleted_id_comes_again_between_the_steps_that_clean_up() {
             once(&t, &dir, true, true, &what);
             for n in 0..12 {
                 if n % 4 == 1 {
-                    t.yo_store().unwrap().close_segment();
+                    t.append_store().unwrap().close_segment();
                 }
                 t.tend();
                 once(&t, &dir, true, true, &what);
             }
             if held == Held::AfterIt {
                 assert_eq!(ids_in(&reader), ["2", "3", "4", "8"], "{what}");
-                reader.execute_batch("SELECT yo_let_go()").unwrap();
+                reader.execute_batch("SELECT append_let_go()").unwrap();
             }
             while t.tend() {}
             once(&t, &dir, true, true, &what);
@@ -1152,13 +1232,13 @@ fn a_deleted_id_comes_again_between_the_steps_that_clean_up() {
                     assert_eq!(rows, usize::from(there), "{what}");
                     assert_eq!(halves(&at), [""; 0], "{what}");
                 };
-                count(&open(&at, YoStore::On));
-                let t = open(&at, YoStore::Back);
+                count(&open(&at, AppendStore::On));
+                let t = open(&at, AppendStore::Back);
                 count(&t);
                 all_back(&t);
                 count(&t);
                 drop(t);
-                count(&open(&at, YoStore::Off));
+                count(&open(&at, AppendStore::Off));
                 starts += 3;
             }
         }
@@ -1183,7 +1263,7 @@ fn a_deleted_id_that_comes_again_in_the_other_store_outlives_the_clean_up() {
         once(t, dir, there, there, what);
         let killed = tempfile::tempdir().unwrap();
         image(dir, killed.path());
-        for state in [YoStore::On, YoStore::Back] {
+        for state in [AppendStore::On, AppendStore::Back] {
             let t = open_as(killed.path(), state, true).unwrap();
             let rows = seen(&t, killed.path()).into_iter().filter(|r| r.0 == "1");
             assert_eq!(
@@ -1194,51 +1274,51 @@ fn a_deleted_id_that_comes_again_in_the_other_store_outlives_the_clean_up() {
             assert_eq!(halves(killed.path()), [""; 0], "{what}, killed: {state:?}");
         }
     };
-    // From `stray.db` to `yo.db`.
+    // From `stray.db` to `append.db`.
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    let t = open_as(dir, YoStore::Off, true).unwrap();
+    let t = open_as(dir, AppendStore::Off, true).unwrap();
     stored(&t, vec![row(1, 1)]);
     drop(t);
-    let mut t = open_as(dir, YoStore::On, true).unwrap();
+    let mut t = open_as(dir, AppendStore::On, true).unwrap();
     many(&t);
     stored(&t, vec![gone(row(1, 1), 7)]);
     check(&t, dir, false, "deleted there");
     t.discard(&id(1), Some(7), false).unwrap();
     check(&t, dir, false, "its deletion let go of there");
     again(&t);
-    assert!(t.yo_store().unwrap().knows(1));
+    assert!(t.append_store().unwrap().knows(1));
     check(&t, dir, true, "again, here");
     t.collect().unwrap();
     check(&t, dir, true, "again, here, and collected there");
     while t.tend() {}
-    t.flush_yo().unwrap();
+    t.flush_append().unwrap();
     drop(t);
     check(
-        &open_as(dir, YoStore::On, true).unwrap(),
+        &open_as(dir, AppendStore::On, true).unwrap(),
         dir,
         true,
         "a start",
     );
 
-    // From `yo.db` to `stray.db`.
+    // From `append.db` to `stray.db`.
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    let t = open_as(dir, YoStore::On, true).unwrap();
+    let t = open_as(dir, AppendStore::On, true).unwrap();
     stored(&t, vec![row(1, 1), row(2, 2)]);
-    t.flush_yo().unwrap();
+    t.flush_append().unwrap();
     drop(t);
-    let mut t = open_as(dir, YoStore::Back, true).unwrap();
+    let mut t = open_as(dir, AppendStore::Back, true).unwrap();
     many(&t);
     stored(&t, vec![gone(row(1, 1), 7)]);
-    assert!(t.yo_store().unwrap().gone(1));
+    assert!(t.append_store().unwrap().gone(1));
     check(&t, dir, false, "deleted here");
     all_back(&t);
     check(&t, dir, false, "its deletion given back");
     t.discard(&id(1), Some(7), false).unwrap();
     check(&t, dir, false, "its deletion let go of there");
     again(&t);
-    assert!(!t.yo_store().unwrap().knows(1));
+    assert!(!t.append_store().unwrap().knows(1));
     check(&t, dir, true, "again, there");
     t.collect().unwrap();
     check(&t, dir, true, "again, there, and collected");
@@ -1250,11 +1330,11 @@ fn a_deleted_id_that_comes_again_in_the_other_store_outlives_the_clean_up() {
 #[test]
 fn a_deleted_id_that_comes_again_in_stray_db_outlives_the_clean_up() {
     let odd = |n: u64| row(format!("odd-{n}"), n);
-    for state in [YoStore::Off, YoStore::Back] {
+    for state in [AppendStore::Off, AppendStore::Back] {
         let dir = tempfile::tempdir().unwrap();
-        let mut t = open_as(dir.path(), YoStore::Off, true).unwrap();
+        let mut t = open_as(dir.path(), AppendStore::Off, true).unwrap();
         stored(&t, vec![row(1, 1)]);
-        if state == YoStore::Back {
+        if state == AppendStore::Back {
             drop(t);
             t = open_as(dir.path(), state, true).unwrap();
         }
@@ -1269,26 +1349,26 @@ fn a_deleted_id_that_comes_again_in_stray_db_outlives_the_clean_up() {
     }
 }
 
-/// A held view sees a row of `stray.db` once also when it goes there, comes in `yo.db`, and is deleted there; and a view
-/// that begins while it changes the store sees it once.
+/// A held view sees a row of `stray.db` once also when it goes there, comes in `append.db`, and is deleted there; and a
+/// view that begins while it changes the store sees it once.
 #[test]
 fn a_view_sees_a_row_once_that_changes_the_store() {
     let dir = tempfile::tempdir().unwrap();
-    let t = open(dir.path(), YoStore::Off);
+    let t = open(dir.path(), AppendStore::Off);
     stored(&t, vec![row(1, 1), row(2, 2)]);
     drop(t);
-    let mut t = open(dir.path(), YoStore::On);
+    let mut t = open(dir.path(), AppendStore::On);
     let db = holder(&t, dir.path());
-    db.execute_batch("SELECT yo_hold()").unwrap();
+    db.execute_batch("SELECT append_hold()").unwrap();
     assert_eq!(ids_in(&db), ["1", "2"]);
     t.discard(&id(1), None, false).unwrap();
     assert_eq!(ids_in(&db), ["1", "2"], "let go of there");
     stored(&t, vec![row(1, 1)]);
-    assert!(t.yo_store().unwrap().knows(1));
+    assert!(t.append_store().unwrap().knows(1));
     assert_eq!(ids_in(&db), ["1", "2"], "come here");
     stored(&t, vec![gone(row(1, 1), 7)]);
     assert_eq!(ids_in(&db), ["1", "2"], "deleted here");
-    db.execute_batch("SELECT yo_let_go()").unwrap();
+    db.execute_batch("SELECT append_let_go()").unwrap();
     assert_eq!(ids_in(&db), ["2"]);
 
     let changes = std::rc::Rc::new(std::cell::RefCell::new(t));
@@ -1312,27 +1392,27 @@ fn a_view_sees_a_row_once_that_changes_the_store() {
 fn a_row_half_way_back_is_one_row_to_whoever_changes_it() {
     for crash in [false, true] {
         let live = tempfile::tempdir().unwrap();
-        let t = open(live.path(), YoStore::On);
+        let t = open(live.path(), AppendStore::On);
         stored(&t, (1..6).map(|n| row(n, n)).collect());
-        t.flush_yo().unwrap();
+        t.flush_append().unwrap();
         drop(t);
-        let mut t = open(live.path(), YoStore::Back);
-        t.yo_store().unwrap().fail(Some("commit"));
+        let mut t = open(live.path(), AppendStore::Back);
+        t.append_store().unwrap().fail(Some("commit"));
         t.tend();
         for n in 1..6 {
             assert_eq!(t.there(n).unwrap(), There::Row);
-            assert!(t.yo_store().unwrap().knows(n), "in both");
+            assert!(t.append_store().unwrap().knows(n), "in both");
         }
         let ids = |t: &Target, dir: &Path| -> Vec<String> {
             seen(t, dir).into_iter().map(|r| r.0).collect()
         };
-        // Refused as long as it cannot be noted; what `yo.db` has nothing to do with is stored.
+        // Refused as long as it cannot be noted; what `append.db` has nothing to do with is stored.
         assert!(write(&t, vec![gone(row(1, 1), 7)])[0].is_err());
         assert!(t.discard(&id(3), None, false).is_err());
         stored(&t, vec![row(6, 6), row("odd-1", 9)]);
         let all = ["1", "2", "3", "4", "5", "6", "odd-1"];
         assert_eq!(ids(&t, live.path()), all);
-        t.yo_store().unwrap().fail(None);
+        t.append_store().unwrap().fail(None);
 
         stored(&t, vec![gone(row(1, 1), 7), row(4, 4)]);
         t.discard(&id(2), None, true).unwrap();
@@ -1356,13 +1436,13 @@ fn a_row_half_way_back_is_one_row_to_whoever_changes_it() {
         if crash {
             image(live.path(), killed.path());
             dir = killed.path();
-            t = open(dir, YoStore::Back);
+            t = open(dir, AppendStore::Back);
         }
         check(&t, dir, "goes on");
         all_back(&t);
         check(&t, dir, "all there");
         drop(t);
-        check(&open(dir, YoStore::Off), dir, "without yo.db");
+        check(&open(dir, AppendStore::Off), dir, "without append.db");
     }
 }
 
@@ -1371,9 +1451,9 @@ fn a_row_half_way_back_is_one_row_to_whoever_changes_it() {
 #[test]
 fn a_row_that_comes_again_outlives_a_stop_and_a_crash_here_too() {
     for stopped in [true, false] {
-        for next in [YoStore::On, YoStore::Back] {
+        for next in [AppendStore::On, AppendStore::Back] {
             let live = tempfile::tempdir().unwrap();
-            let mut t = open(live.path(), YoStore::On);
+            let mut t = open(live.path(), AppendStore::On);
             stored(&t, [1, 2, 3].map(|n| row(n, n)).into());
             stored(&t, vec![gone(row(1, 1), 1_000), gone(row(2, 2), 1_000)]);
             t.discard(&id(1), Some(1_000), false).unwrap();
@@ -1386,8 +1466,8 @@ fn a_row_that_comes_again_outlives_a_stop_and_a_crash_here_too() {
             };
             if stopped {
                 while t.tend() {}
-                t.flush_yo().unwrap();
-                assert!(!t.yo_store().unwrap().unsettled());
+                t.flush_append().unwrap();
+                assert!(!t.append_store().unwrap().unsettled());
                 assert_eq!(rows(&t, dir), ["1", "3"], "{why}");
             } else {
                 image(live.path(), killed.path());
@@ -1414,14 +1494,14 @@ fn a_row_that_comes_again_outlives_a_stop_and_a_crash_here_too() {
             t.collect().unwrap();
             assert_eq!(rows(&t, dir), ["3"], "{why}");
             refused(1);
-            t.flush_yo().unwrap();
+            t.flush_append().unwrap();
             drop(t);
             assert_eq!(rows(&open(dir, next), dir), ["3"], "{why}");
         }
     }
 }
 
-/// What a power cut leaves: `yo.db` syncs each commit, `stray.db` loses all since the last one that was synced.
+/// What a power cut leaves: `append.db` syncs each commit, `stray.db` loses all since the last one that was synced.
 fn power_cut(from: &Path, to: &Path) {
     image(from, to);
     let wal = to.join("stray.db-wal");
@@ -1433,14 +1513,14 @@ fn power_cut(from: &Path, to: &Path) {
     }
 }
 /// An id deleted in `stray.db`, its tombstone let go of or expired, and put again. A power cut takes the last commits of
-/// `stray.db`. With that alone the put goes with them. With `yo.db` the put was synced: it must not meet a tombstone that
-/// was gone when it was confirmed.
+/// `stray.db`. With that alone the put goes with them. With `append.db` the put was synced: it must not meet a
+/// tombstone that was gone when it was confirmed.
 #[test]
 fn a_power_cut_brings_no_deletion_back_over_a_row_confirmed_after_it() {
     for expires in [false, true] {
-        for state in [YoStore::Off, YoStore::On] {
+        for state in [AppendStore::Off, AppendStore::On] {
             let dir = tempfile::tempdir().unwrap();
-            let t = open(dir.path(), YoStore::Off);
+            let t = open(dir.path(), AppendStore::Off);
             stored(&t, vec![row(1, 1), row(2, 2)]);
             stored(&t, vec![gone(row(1, 1), 7)]);
             drop(t);
@@ -1456,7 +1536,11 @@ fn a_power_cut_brings_no_deletion_back_over_a_row_confirmed_after_it() {
             power_cut(dir.path(), cut.path());
             let t = open(cut.path(), state);
             let found = t.lookup(&id(1)).unwrap().map(|r| r.deleted);
-            let wanted = if state == YoStore::On { None } else { Some(7) };
+            let wanted = if state == AppendStore::On {
+                None
+            } else {
+                Some(7)
+            };
             assert_eq!(found, Some(wanted), "{state:?}, expires {expires}");
             assert_eq!(halves(cut.path()), [""; 0]);
         }
@@ -1471,38 +1555,39 @@ fn a_power_cut_brings_back_no_deletion_that_a_killed_run_let_go_of() {
     for dir in &dirs {
         fs::create_dir(dir).unwrap();
     }
-    let t = open(&dirs[0], YoStore::Off);
+    let t = open(&dirs[0], AppendStore::Off);
     stored(&t, vec![row(1, 1)]);
     stored(&t, vec![gone(row(1, 1), 7)]);
     drop(t);
-    let mut t = open(&dirs[0], YoStore::Off);
+    let mut t = open(&dirs[0], AppendStore::Off);
     t.discard(&id(1), Some(7), false).unwrap();
     image(&dirs[0], &dirs[1]);
-    let t = open(&dirs[1], YoStore::On);
+    let t = open(&dirs[1], AppendStore::On);
     assert!(t.lookup(&id(1)).unwrap().is_none());
     stored(&t, vec![row(1, 1)]);
     power_cut(&dirs[1], &dirs[2]);
-    let t = open(&dirs[2], YoStore::On);
+    let t = open(&dirs[2], AppendStore::On);
     assert_eq!(t.lookup(&id(1)).unwrap().map(|r| r.deleted), Some(None));
 }
 
-/// `YoRows` first, then the copy of `stray.db`, then the rows: each is in the archive once, also one that moved in
-/// between, and the archive is as a node without `yo.db` wrote it. Another program reads the same rows by plain SQL.
+/// `AppendRows` first, then the copy of `stray.db`, then the rows: each is in the archive once, also one that moved in
+/// between, and the archive is as a node without `append.db` wrote it. Another program reads the same rows by plain
+/// SQL.
 #[test]
-fn an_archive_has_the_rows_of_yo_db_in_its_copy_of_stray_db() {
+fn an_archive_has_the_rows_of_append_db_in_its_copy_of_stray_db() {
     let dir = tempfile::tempdir().unwrap();
-    let t = open(dir.path(), YoStore::Off);
+    let t = open(dir.path(), AppendStore::Off);
     stored(&t, vec![row(1, 1), row(2, 2)]);
     stored(&t, vec![gone(row(2, 2), 7)]);
     drop(t);
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     stored(&t, (3..12).map(|n| row(n, n)).collect());
     stored(&t, vec![row("odd-1", 9)]);
     let mut own = row(12, 12);
     (own.has_nodes, own.addr, own.aliases) = (false, own.row.id.clone(), vec![]);
     stored(&t, vec![own.clone()]);
     // Some in two segments, one deleted.
-    t.yo_store().unwrap().close_segment();
+    t.append_store().unwrap().close_segment();
     stored(&t, vec![gone(row(3, 3), 7), row(13, 13)]);
     for _ in 0..3 {
         t.tend();
@@ -1512,7 +1597,7 @@ fn an_archive_has_the_rows_of_yo_db_in_its_copy_of_stray_db() {
 
     // As the admin page may read it.
     let other = Connection::open_with_flags(
-        dir.path().join("yo.db"),
+        dir.path().join("append.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -1528,7 +1613,7 @@ fn an_archive_has_the_rows_of_yo_db_in_its_copy_of_stray_db() {
         "WITH y AS ({}), e AS ({})
          SELECT CAST(y.id AS TEXT), p.place->>'$.from', p.place->>'$.to', lower(hex(y.device)), y.received_at, (y.bytes*4+2)/3
          FROM y JOIN place p ON p.n=y.place WHERE y.seq NOT IN (SELECT seq FROM e) GROUP BY y.seq",
-        each(&|n| format!("SELECT seq,id,device,place,received_at,length(envelope) bytes FROM yo_{n}")).join(" UNION ALL "),
+        each(&|n| format!("SELECT seq,id,device,place,received_at,length(envelope) bytes FROM row_{n}")).join(" UNION ALL "),
         each(&|n| format!("SELECT seq FROM end_{n}")).join(" UNION ALL "),
     );
     let mut told: Vec<(String, String, String, String, i64, i64)> = other
@@ -1558,14 +1643,14 @@ fn an_archive_has_the_rows_of_yo_db_in_its_copy_of_stray_db() {
     assert_eq!(told, ours);
     drop(other);
 
-    let held = append::YoRows::read(dir.path()).unwrap();
+    let held = append::AppendRows::read(dir.path()).unwrap();
     // The way back begins between the two copies.
-    t.flush_yo().unwrap();
-    t.yo_back();
+    t.flush_append().unwrap();
+    t.append_back();
     for _ in 0..20 {
         t.tend();
     }
-    assert!(t.yo_store().unwrap().void(), "all moved meanwhile");
+    assert!(t.append_store().unwrap().void(), "all moved meanwhile");
     let copy = tempfile::tempdir().unwrap();
     t.db.execute(
         "VACUUM INTO ?",
@@ -1574,25 +1659,25 @@ fn an_archive_has_the_rows_of_yo_db_in_its_copy_of_stray_db() {
     .unwrap();
     let db = Connection::open(copy.path().join("stray.db")).unwrap();
     assert_eq!(held.into_copy(&db).unwrap(), 0, "all there already");
-    assert_eq!(t.yo_store().unwrap().state(), None);
+    assert_eq!(t.append_store().unwrap().state(), None);
     // And for a file that holds nothing any more, or none.
-    for yo in [dir.path(), copy.path()] {
-        let none = append::YoRows::read(yo).unwrap();
+    for data in [dir.path(), copy.path()] {
+        let none = append::AppendRows::read(data).unwrap();
         assert_eq!(none.into_copy(&db).unwrap(), 0);
     }
     drop(db);
-    let back = open(copy.path(), YoStore::Off);
+    let back = open(copy.path(), AppendStore::Off);
     assert_eq!(seen(&back, copy.path()), wanted);
     drop((back, t));
 
-    // Without a move in between, all come from `yo.db`.
+    // Without a move in between, all come from `append.db`.
     let dir = tempfile::tempdir().unwrap();
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     stored(&t, (3..9).map(|n| row(n, n)).collect());
     stored(&t, vec![own.clone(), gone(row(3, 3), 7)]);
-    t.yo_store().unwrap().close_segment();
+    t.append_store().unwrap().close_segment();
     stored(&t, vec![row(20, 20)]);
-    let held = append::YoRows::read(dir.path()).unwrap();
+    let held = append::AppendRows::read(dir.path()).unwrap();
     let copy = tempfile::tempdir().unwrap();
     t.db.execute(
         "VACUUM INTO ?",
@@ -1602,7 +1687,7 @@ fn an_archive_has_the_rows_of_yo_db_in_its_copy_of_stray_db() {
     let db = Connection::open(copy.path().join("stray.db")).unwrap();
     assert_eq!(held.into_copy(&db).unwrap(), 7);
     drop(db);
-    let back = open(copy.path(), YoStore::Off);
+    let back = open(copy.path(), AppendStore::Off);
     assert_eq!(seen(&back, copy.path()), seen(&t, dir.path()));
     assert_eq!(halves(copy.path()), [""; 0]);
     for n in [4, 5, 12, 20] {
@@ -1610,15 +1695,15 @@ fn an_archive_has_the_rows_of_yo_db_in_its_copy_of_stray_db() {
     }
 }
 
-/// Without `yo.db`, `Back` is the same as `Off`: no file, no mark.
+/// Without `append.db`, `Back` is the same as `Off`: no file, no mark.
 #[test]
-fn back_without_yo_db_creates_nothing() {
-    for state in [YoStore::Off, YoStore::Back] {
+fn back_without_append_db_creates_nothing() {
+    for state in [AppendStore::Off, AppendStore::Back] {
         let dir = tempfile::tempdir().unwrap();
         let t = open(dir.path(), state);
         stored(&t, vec![row(1, 1)]);
-        t.yo_back();
-        assert!(!t.tend() && t.yo_store().is_none());
+        t.append_back();
+        assert!(!t.tend() && t.append_store().is_none());
         assert_eq!(t.there(1).unwrap(), There::Row);
         let names = fs::read_dir(dir.path()).unwrap();
         let names: Vec<_> = names
@@ -1627,7 +1712,7 @@ fn back_without_yo_db_creates_nothing() {
         assert!(
             !names
                 .iter()
-                .any(|n| n.starts_with("yo") || n.starts_with(append::LOCK)),
+                .any(|n| n.starts_with("append") || n.starts_with(append::LOCK)),
             "{names:?}"
         );
     }
@@ -1636,15 +1721,15 @@ fn back_without_yo_db_creates_nothing() {
 #[test]
 fn the_way_back_begins_while_the_node_runs() {
     let dir = tempfile::tempdir().unwrap();
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     stored(&t, (1..4).map(|n| row(n, n)).collect());
     stored(&t, vec![gone(row(3, 3), 7)]);
-    let state = || t.yo_store().unwrap().state();
+    let state = || t.append_store().unwrap().state();
     let now = state().unwrap();
     assert_eq!((now.on, now.rows, now.deletions), (true, 2, 1));
     assert!(now.bytes > 0 && append::locks(dir.path()));
-    t.yo_back();
-    t.yo_back();
+    t.append_back();
+    t.append_back();
     stored(&t, vec![row(5, 5)]);
     assert_eq!(t.there(5).unwrap(), There::Row);
     let now = state().unwrap();
@@ -1653,12 +1738,12 @@ fn the_way_back_begins_while_the_node_runs() {
     while state().is_some() {
         t.tend();
         assert_eq!(seen(&t, dir.path()), rows);
-        assert!(t.yo.as_ref().unwrap().told.borrow().is_empty());
+        assert!(t.append.as_ref().unwrap().told.borrow().is_empty());
     }
     assert!(!append::locks(dir.path()));
     drop(t);
-    let t = open(dir.path(), YoStore::Off);
-    assert!(t.yo_store().is_none() && !dir.path().join("yo.db").exists());
+    let t = open(dir.path(), AppendStore::Off);
+    assert!(t.append_store().is_none() && !dir.path().join("append.db").exists());
     assert_eq!(seen(&t, dir.path()), rows);
 }
 
@@ -1667,11 +1752,11 @@ fn the_way_back_begins_while_the_node_runs() {
 #[test]
 fn each_id_of_a_join_has_its_own_envelope() {
     let dir = tempfile::tempdir().unwrap();
-    let t = open(dir.path(), YoStore::On);
+    let t = open(dir.path(), AppendStore::On);
     stored(&t, (1..=9).map(|n| row(n, n)).collect());
     let path = dir.path().join("stray.db");
     let db = Connection::open(&path).unwrap();
-    t.yo_store().unwrap().attach(&db, &path).unwrap();
+    t.append_store().unwrap().attach(&db, &path).unwrap();
     let wanted: Vec<String> = (1..=9u64)
         .map(|n| append::b64(&n.to_le_bytes()[..1 + n as usize % 8]))
         .collect();

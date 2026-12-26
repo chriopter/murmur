@@ -24,7 +24,7 @@ impl Rnd {
         self.next() % n
     }
 }
-fn yo(rnd: &mut Rnd, id: u64) -> Yo {
+fn waiting(rnd: &mut Rnd, id: u64) -> Waiting {
     let mut device = [0; 16];
     device[0] = rnd.below(8) as u8;
     let to = ["fra", "nrt"][rnd.below(2) as usize];
@@ -35,7 +35,7 @@ fn yo(rnd: &mut Rnd, id: u64) -> Yo {
         aliases: vec![format!("message\0{to}")],
     };
     let envelope = (0..1 + rnd.below(900)).map(|_| rnd.next() as u8).collect();
-    Yo {
+    Waiting {
         id,
         device,
         place,
@@ -67,7 +67,7 @@ fn seen(db: &Connection, sql: &str) -> Rows {
         .collect::<rusqlite::Result<_>>()
         .unwrap()
 }
-fn told(y: &Yo) -> (String, String, String, String, i64, String, String) {
+fn told(y: &Waiting) -> (String, String, String, String, i64, String, String) {
     let e = b64(&y.envelope);
     (
         y.id.to_string(),
@@ -94,7 +94,7 @@ fn copy(from: &Path, to: &Path, name: &str) {
     }
 }
 /// Neither lost nor twice, nor back after its deletion, by every way SQL asks.
-fn holds(db: &Connection, live: &BTreeMap<u64, Yo>, what: &str) {
+fn holds(db: &Connection, live: &BTreeMap<u64, Waiting>, what: &str) {
     let mut wanted: Rows = live.values().map(told).collect();
     wanted.sort();
     assert_eq!(seen(db, "message ORDER BY id"), wanted, "{what}");
@@ -222,7 +222,7 @@ fn slot_of(store: &Store, id: u64) -> Option<i64> {
         let row = index.lives(id).filter(|(_, e)| e.here());
         row.map(|(seq, _)| seq)
     });
-    seq.map(|seq| YO_SLOTS + seq as i64)
+    seq.map(|seq| APPEND_SLOTS + seq as i64)
 }
 /// Each debt is there, wherever its record lives. In `stray.db` it may ask for more than was owed, never for less.
 fn owes(old: &Old, store: &Store, owed: &Owed, but: Option<u64>, what: &str) {
@@ -258,7 +258,7 @@ fn owes(old: &Old, store: &Store, owed: &Owed, but: Option<u64>, what: &str) {
         );
         // As its lanes and waiting holders say.
         let index = store.shared.index.read().unwrap();
-        let seq = (slot - YO_SLOTS) as u64;
+        let seq = (slot - APPEND_SLOTS) as u64;
         for (n, lane) in index.lanes.iter().enumerate() {
             assert_eq!(lane.contains(&seq), now.lane == Some(n as u8), "{what}");
         }
@@ -272,12 +272,12 @@ fn owes(old: &Old, store: &Store, owed: &Owed, but: Option<u64>, what: &str) {
     }
 }
 
-/// Random work; at every step between two commits the files are copied, `stray.db` and `yo.db` as of each step since
-/// the last sync of either in every pairing the disk can leave, and a start on them has to find each Yo once, and all
-/// that is owed for it.
+/// Random work; at every step between two commits the files are copied, `stray.db` and `append.db` as of each step
+/// since the last sync of either in every pairing the disk can leave, and a start on them has to find each Waiting
+/// once, and all that is owed for it.
 #[test]
 fn a_crash_at_any_step_neither_loses_nor_repeats_nor_revives() {
-    let seeds = std::env::var("YO_SEEDS")
+    let seeds = std::env::var("MURM_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(12u64);
@@ -289,18 +289,18 @@ fn a_crash_at_any_step_neither_loses_nor_repeats_nor_revives() {
         let dir = root.path().join("live");
         fs::create_dir(&dir).unwrap();
         let old = Old::open(&dir);
-        let store = Store::open(&dir.join("yo.db")).unwrap();
+        let store = Store::open(&dir.join("append.db")).unwrap();
         let db = reader(&dir, &store);
-        let mut live = BTreeMap::<u64, Yo>::new();
+        let mut live = BTreeMap::<u64, Waiting>::new();
         let mut deleted = BTreeSet::<u64>::new();
-        let mut known = BTreeMap::<u64, Yo>::new();
+        let mut known = BTreeMap::<u64, Waiting>::new();
         let mut owed = Owed::new();
         let mut back = false;
         for round in 0..60u64 {
             let crash = |step: &'static str| {
                 let at = tempfile::tempdir_in(root.path()).unwrap();
                 copy(&dir, at.path(), "stray.db");
-                copy(&dir, at.path(), "yo.db");
+                copy(&dir, at.path(), "append.db");
                 (step, at)
             };
             let taken = RefCell::new(Vec::new());
@@ -340,7 +340,10 @@ fn a_crash_at_any_step_neither_loses_nor_repeats_nor_revives() {
                         } else {
                             9_900 + round * 7 + n
                         };
-                        let y = known.entry(id).or_insert_with(|| yo(&mut rnd, id)).clone();
+                        let y = known
+                            .entry(id)
+                            .or_insert_with(|| waiting(&mut rnd, id))
+                            .clone();
                         ops.push((Op::Put(y), debt(&mut rnd)));
                     }
                     if back {
@@ -426,13 +429,13 @@ fn a_crash_at_any_step_neither_loses_nor_repeats_nor_revives() {
             // Each commit of either is synced, so the states are what a power cut leaves too. A disk that lost the last
             // sync of one of the two: the state before in one with this one in the other.
             for n in 0..states.len() {
-                for lost in ["none", "stray.db", "yo.db"] {
+                for lost in ["none", "stray.db", "append.db"] {
                     if n == 0 && lost != "none" {
                         continue;
                     }
                     let at = tempfile::tempdir_in(root.path()).unwrap();
                     copy(states[n].1.path(), at.path(), "stray.db");
-                    copy(states[n].1.path(), at.path(), "yo.db");
+                    copy(states[n].1.path(), at.path(), "append.db");
                     if lost != "none" {
                         let _ = fs::remove_file(at.path().join(format!("{lost}-wal")));
                         copy(states[n - 1].1.path(), at.path(), lost);
@@ -443,7 +446,7 @@ fn a_crash_at_any_step_neither_loses_nor_repeats_nor_revives() {
                     );
                     let (old, store) = (
                         Old::open(at.path()),
-                        Store::open(&at.path().join("yo.db")).unwrap(),
+                        Store::open(&at.path().join("append.db")).unwrap(),
                     );
                     // A second crash, while the first is settled.
                     let twice = tempfile::tempdir_in(root.path()).unwrap();
@@ -452,20 +455,20 @@ fn a_crash_at_any_step_neither_loses_nor_repeats_nor_revives() {
                         .settle(&old, &mut |_| {
                             if std::mem::take(&mut first) {
                                 copy(at.path(), twice.path(), "stray.db");
-                                copy(at.path(), twice.path(), "yo.db");
+                                copy(at.path(), twice.path(), "append.db");
                             }
                         })
                         .unwrap();
                     holds(&reader(at.path(), &store), &live, &what);
                     // Between two commits of one piece of work a "done" from before it may not be written yet.
                     let mut owed = owed.clone();
-                    if n + 1 < states.len() || lost == "yo.db" {
+                    if n + 1 < states.len() || lost == "append.db" {
                         for (id, may) in &mut owed {
                             may.extend(before.get(id).into_iter().flatten().cloned());
                         }
                     }
                     owes(&old, &store, &owed, None, &what);
-                    if lost != "yo.db" {
+                    if lost != "append.db" {
                         let seq = store.shared.index.read().unwrap().seq;
                         assert_eq!(seq, given, "{what}: a seq is given again");
                     }
@@ -473,7 +476,7 @@ fn a_crash_at_any_step_neither_loses_nor_repeats_nor_revives() {
                     if !first {
                         let (old, store) = (
                             Old::open(twice.path()),
-                            Store::open(&twice.path().join("yo.db")).unwrap(),
+                            Store::open(&twice.path().join("append.db")).unwrap(),
                         );
                         store.settle(&old, &mut |_| ()).unwrap();
                         holds(
@@ -507,7 +510,7 @@ fn a_crash_at_any_step_neither_loses_nor_repeats_nor_revives() {
                     drop((old, store));
                     let (old, store) = (
                         Old::open(at.path()),
-                        Store::open(&at.path().join("yo.db")).unwrap(),
+                        Store::open(&at.path().join("append.db")).unwrap(),
                     );
                     store.settle(&old, &mut |_| ()).unwrap();
                     holds(
@@ -553,9 +556,9 @@ fn a_crash_at_any_step_neither_loses_nor_repeats_nor_revives() {
 fn readers_see_each_row_once_while_it_moves() {
     let dir = tempfile::tempdir().unwrap();
     let old = Old::open(dir.path());
-    let store = Store::open(&dir.path().join("yo.db")).unwrap();
+    let store = Store::open(&dir.path().join("append.db")).unwrap();
     let mut rnd = Rnd(5);
-    let rows: Vec<Yo> = (0..400).map(|n| yo(&mut rnd, 5_000 + n)).collect();
+    let rows: Vec<Waiting> = (0..400).map(|n| waiting(&mut rnd, 5_000 + n)).collect();
     let ops: Vec<Op> = rows.iter().cloned().map(Op::Put).collect();
     store.commit(&ops, |id| old.there(id)).unwrap();
     let ended = AtomicBool::new(false);
@@ -615,10 +618,10 @@ fn readers_see_each_row_once_while_it_moves() {
 fn what_expires_stays_away() {
     let dir = tempfile::tempdir().unwrap();
     let old = Old::open(dir.path());
-    let path = dir.path().join("yo.db");
+    let path = dir.path().join("append.db");
     let store = Store::open(&path).unwrap();
     let mut rnd = Rnd(9);
-    let rows: Vec<Yo> = (0..40).map(|n| yo(&mut rnd, 100 + n)).collect();
+    let rows: Vec<Waiting> = (0..40).map(|n| waiting(&mut rnd, 100 + n)).collect();
     store
         .commit(
             &rows.iter().cloned().map(Op::Put).collect::<Vec<_>>(),
@@ -666,16 +669,16 @@ fn the_mark_is_told_from_one_of_a_backup() {
 fn a_deletion_here_wins_over_a_row_there() {
     let dir = tempfile::tempdir().unwrap();
     let old = Old::open(dir.path());
-    let store = Store::open(&dir.path().join("yo.db")).unwrap();
+    let store = Store::open(&dir.path().join("append.db")).unwrap();
     let mut rnd = Rnd(3);
-    let (one, two) = (yo(&mut rnd, 500), yo(&mut rnd, 501));
+    let (one, two) = (waiting(&mut rnd, 500), waiting(&mut rnd, 501));
     let none = Stand::default;
     old.put(&[(one.clone(), none()), (two.clone(), none())])
         .unwrap();
     store
         .commit(&[Op::Delete(500, 1_800_000_000)], |_| Ok(There::Nothing))
         .unwrap();
-    let store = Store::open(&dir.path().join("yo.db")).unwrap();
+    let store = Store::open(&dir.path().join("append.db")).unwrap();
     assert_eq!(store.settle(&old, &mut |_| ()).unwrap(), 1);
     let live = [(501, two)].into();
     holds(&reader(dir.path(), &store), &live, "settled");
@@ -693,7 +696,7 @@ fn a_deletion_here_wins_over_a_row_there() {
 #[test]
 fn the_store_answers_as_stray_db_does() {
     // In a process of its own: another test sets the clock of this one, and `Target` moves its deletions along.
-    const CHILD: &str = "YO_TEST_COMPARE_CHILD";
+    const CHILD: &str = "MURM_TEST_COMPARE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let name = "append::tests::the_store_answers_as_stray_db_does";
         let ended = std::process::Command::new(std::env::current_exe().unwrap())
@@ -704,7 +707,7 @@ fn the_store_answers_as_stray_db_does() {
         assert!(ended.success());
         return;
     }
-    let seeds = std::env::var("YO_SEEDS")
+    let seeds = std::env::var("MURM_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(40u64);
@@ -713,12 +716,12 @@ fn the_store_answers_as_stray_db_does() {
         let mut rnd = Rnd(seed * 104_729 + 5);
         let dir = tempfile::tempdir().unwrap();
         let mut old = Old::open(dir.path());
-        let path = dir.path().join("yo.db");
+        let path = dir.path().join("append.db");
         let mut store = Store::open(&path).unwrap();
         let mut reader = store.reader().unwrap();
-        let mut known = BTreeMap::<u64, Yo>::new();
+        let mut known = BTreeMap::<u64, Waiting>::new();
         let now = crate::stray::now();
-        let here = |slot: i64| if slot == 0 { 0 } else { slot + YO_SLOTS };
+        let here = |slot: i64| if slot == 0 { 0 } else { slot + APPEND_SLOTS };
         for round in 0..120u64 {
             let what = format!("seed {seed} round {round}");
             let all = old.0.placements(0, i64::MAX, 100_000).unwrap();
@@ -737,7 +740,10 @@ fn the_store_answers_as_stray_db_does() {
                             .filter(|_| rnd.below(2) == 0)
                             .unwrap_or(9_900 + round * 7 + n);
                         let fresh = !known.contains_key(&id);
-                        let mut y = known.entry(id).or_insert_with(|| yo(&mut rnd, id)).clone();
+                        let mut y = known
+                            .entry(id)
+                            .or_insert_with(|| waiting(&mut rnd, id))
+                            .clone();
                         if rnd.below(12) == 0 {
                             // One that contradicts.
                             y.envelope.push(1);
@@ -826,7 +832,7 @@ fn the_store_answers_as_stray_db_does() {
                         })
                     };
                     let a = old.0.complete_parity(lane, list(0));
-                    let b = store.complete_parity(lane, list(YO_SLOTS));
+                    let b = store.complete_parity(lane, list(APPEND_SLOTS));
                     assert_eq!(
                         a.map_err(|e| e.to_string()),
                         b.map_err(|e| e.to_string()),
@@ -849,12 +855,12 @@ fn the_store_answers_as_stray_db_does() {
                 14 | 15 => {
                     let peer = [None, Some(1), Some(3 << 62)][rnd.below(3) as usize];
                     let through = all.iter().map(|p| p.slot).nth(rnd.below(40) as usize);
-                    let through = through.unwrap_or(i64::MAX - YO_SLOTS);
+                    let through = through.unwrap_or(i64::MAX - APPEND_SLOTS);
                     let (known, deps) = (some_peers(&mut rnd), some_peers(&mut rnd));
                     let (salt, audit) = (rnd.below(5) as i64, rnd.below(2) == 0);
                     let asked = RefCell::new(Vec::new());
                     let delta = |slot: i64, addr: &str, aliases: Option<&[String]>, id: &str| {
-                        let slot = slot % YO_SLOTS;
+                        let slot = slot % APPEND_SLOTS;
                         let to = aliases.map(<[_]>::to_vec);
                         asked
                             .borrow_mut()
@@ -1037,13 +1043,13 @@ fn buried(t: &Tomb) -> Record {
 #[test]
 fn a_page_ends_at_its_budget() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("yo.db")).unwrap();
+    let store = Store::open(&dir.path().join("append.db")).unwrap();
     let mut rnd = Rnd(4);
     let ops: Vec<(Op, Debt)> = [450_000, 450_000, 900_000, 10]
         .into_iter()
         .zip(1..)
         .map(|(bytes, id)| {
-            let mut y = yo(&mut rnd, id);
+            let mut y = waiting(&mut rnd, id);
             y.envelope = vec![1; bytes];
             let parity = true;
             (
@@ -1071,26 +1077,26 @@ fn a_page_ends_at_its_budget() {
 #[test]
 fn done_waits_for_the_next_commit() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("yo.db");
+    let path = dir.path().join("append.db");
     let store = Store::open(&path).unwrap();
     let mut rnd = Rnd(6);
     let owing = Debt {
         parity: true,
         dependencies: Some((vec![1, 2], vec![])),
     };
-    let put = |rnd: &mut Rnd, id| [(Op::Put(yo(rnd, id)), owing.clone())];
+    let put = |rnd: &mut Rnd, id| [(Op::Put(waiting(rnd, id)), owing.clone())];
     store
         .commit_owing(&put(&mut rnd, 1), |_| Ok(There::Nothing))
         .unwrap();
     let done = || ParityCompletion {
-        slot: YO_SLOTS + 1,
+        slot: APPEND_SLOTS + 1,
         deleted: None,
         known: None,
         dependencies: vec![1, 2],
         missing: vec![],
         next: None,
     };
-    let lane = |s: &Store| s.stand(YO_SLOTS + 1).unwrap().lane;
+    let lane = |s: &Store| s.stand(APPEND_SLOTS + 1).unwrap().lane;
     store
         .complete_parity(Lane::Repair, std::iter::once(done()))
         .unwrap();
@@ -1119,9 +1125,9 @@ fn done_waits_for_the_next_commit() {
 fn who_reads_already_reads_to_the_end() {
     let dir = tempfile::tempdir().unwrap();
     let old = Old::open(dir.path());
-    let store = Store::open(&dir.path().join("yo.db")).unwrap();
+    let store = Store::open(&dir.path().join("append.db")).unwrap();
     let mut rnd = Rnd(8);
-    let rows: Vec<Yo> = (0..2500).map(|n| yo(&mut rnd, 5_000 + n)).collect();
+    let rows: Vec<Waiting> = (0..2500).map(|n| waiting(&mut rnd, 5_000 + n)).collect();
     let ops: Vec<Op> = rows.iter().cloned().map(Op::Put).collect();
     store.commit(&ops, |id| old.there(id)).unwrap();
     let db = reader(dir.path(), &store);
@@ -1157,13 +1163,13 @@ fn who_reads_already_reads_to_the_end() {
 #[test]
 fn a_moved_row_does_not_live_again_from_its_old_place() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("yo.db");
+    let path = dir.path().join("append.db");
     let store = Store::open(&path).unwrap();
     let mut rnd = Rnd(12);
     let nothing = |_| Ok(There::Nothing);
     let mut ops = Vec::new();
     for id in 1..=20 {
-        let mut y = yo(&mut rnd, id);
+        let mut y = waiting(&mut rnd, id);
         y.envelope = vec![1; 100];
         ops.push(Op::Put(y));
     }
@@ -1207,7 +1213,7 @@ pub(super) fn between() {
         then();
     }
 }
-pub(super) fn note_shown(c: &YoCursor<'_>) {
+pub(super) fn note_shown(c: &AppendCursor<'_>) {
     SHOWN.with_borrow_mut(|shown| {
         let Some(shown) = shown else { return };
         let View { commit, seq, both } = c.view;
@@ -1217,7 +1223,7 @@ pub(super) fn note_shown(c: &YoCursor<'_>) {
             let e = format!("dead {} moving {} segment {}", e.dead, e.moving, e.segment);
             (
                 name(c.here.rows.front().unwrap().1.id),
-                format!("yo.db seq {at} {e}; {view}"),
+                format!("append.db seq {at} {e}; {view}"),
             )
         } else {
             let id = c.there.rows.front().unwrap().id.clone();
@@ -1238,7 +1244,7 @@ impl Store {
             .collect();
         let mut lies = Vec::new();
         for n in i.segments.keys() {
-            for what in ["yo", "end"] {
+            for what in ["row", "end"] {
                 let sql = format!("SELECT seq FROM {what}_{n} WHERE id=?");
                 let mut s = w.db.prepare(&sql).unwrap();
                 let seqs = s.query_map([id as i64], |r| r.get::<_, i64>(0)).unwrap();
@@ -1291,7 +1297,7 @@ fn a_way_back_that_fails_half_way_goes_on_later() {
         fn there(&self, id: u64) -> Result<There> {
             self.0.there(id)
         }
-        fn put(&self, rows: &[(Yo, Stand)]) -> Result<()> {
+        fn put(&self, rows: &[(Waiting, Stand)]) -> Result<()> {
             if self.1 {
                 return Err(err("full"));
             }
@@ -1306,13 +1312,13 @@ fn a_way_back_that_fails_half_way_goes_on_later() {
     }
     let dir = tempfile::tempdir().unwrap();
     let old = Old::open(dir.path());
-    let store = Store::open(&dir.path().join("yo.db")).unwrap();
+    let store = Store::open(&dir.path().join("append.db")).unwrap();
     let mut rnd = Rnd(11);
-    let rows: Vec<Yo> = (0..8).map(|n| yo(&mut rnd, 100 + n)).collect();
+    let rows: Vec<Waiting> = (0..8).map(|n| waiting(&mut rnd, 100 + n)).collect();
     let mut ops: Vec<Op> = rows.iter().cloned().map(Op::Put).collect();
     ops.push(Op::Delete(777, 1_800_000_000));
     store.commit(&ops, |id| old.there(id)).unwrap();
-    let live: BTreeMap<u64, Yo> = rows.into_iter().map(|y| (y.id, y)).collect();
+    let live: BTreeMap<u64, Waiting> = rows.into_iter().map(|y| (y.id, y)).collect();
     let db = reader(dir.path(), &store);
     for with_rows in [true, false] {
         let failing = Failing(&old, with_rows);
@@ -1347,26 +1353,26 @@ fn what_was_let_go_of_stays_away() {
     let dir = root.path().join("live");
     fs::create_dir(&dir).unwrap();
     let old = Old::open(&dir);
-    let store = Store::open(&dir.join("yo.db")).unwrap();
+    let store = Store::open(&dir.join("append.db")).unwrap();
     let mut rnd = Rnd(12);
-    let rows: Vec<Yo> = (0..6).map(|n| yo(&mut rnd, 100 + n)).collect();
+    let rows: Vec<Waiting> = (0..6).map(|n| waiting(&mut rnd, 100 + n)).collect();
     let mut ops: Vec<Op> = rows.iter().cloned().map(Op::Put).collect();
     ops.extend([Op::Delete(101, 50), Op::Delete(777, 50)]);
     store.commit(&ops, |id| old.there(id)).unwrap();
-    let mut live: BTreeMap<u64, Yo> = rows.into_iter().map(|y| (y.id, y)).collect();
+    let mut live: BTreeMap<u64, Waiting> = rows.into_iter().map(|y| (y.id, y)).collect();
     live.remove(&101);
     // One that reads already goes on reading.
     let db = reader(&dir, &store);
-    db.execute_batch("SELECT yo_hold()").unwrap();
+    db.execute_batch("SELECT append_hold()").unwrap();
     holds(&db, &live, "held before");
     let before = live.clone();
     let mut images = 0;
-    let mut check = |live: &BTreeMap<u64, Yo>, gone: &[u64]| {
+    let mut check = |live: &BTreeMap<u64, Waiting>, gone: &[u64]| {
         let at = tempfile::tempdir_in(root.path()).unwrap();
         copy(&dir, at.path(), "stray.db");
-        copy(&dir, at.path(), "yo.db");
+        copy(&dir, at.path(), "append.db");
         let old = Old::open(at.path());
-        let store = Store::open(&at.path().join("yo.db")).unwrap();
+        let store = Store::open(&at.path().join("append.db")).unwrap();
         store.settle(&old, &mut |_| ()).unwrap();
         holds(&reader(at.path(), &store), live, "after a crash");
         for id in [101, 777] {
@@ -1395,7 +1401,7 @@ fn what_was_let_go_of_stays_away() {
     holds(&reader(&dir, &store), &live, "let go of");
     holds(&db, &before, "still held");
     assert!(!store.writer.lock().unwrap().left.is_empty());
-    db.execute_batch("SELECT yo_let_go()").unwrap();
+    db.execute_batch("SELECT append_let_go()").unwrap();
     store.close_segment();
     while store.sweep(100, &mut |_| check(&live, &[])).unwrap() {}
     assert!(store.writer.lock().unwrap().left.is_empty() && images > 4);
@@ -1413,16 +1419,16 @@ fn what_was_let_go_of_stays_away() {
 fn a_held_view_keeps_a_row_that_goes_and_comes_again() {
     let dir = tempfile::tempdir().unwrap();
     let old = Old::open(dir.path());
-    let store = Store::open(&dir.path().join("yo.db")).unwrap();
+    let store = Store::open(&dir.path().join("append.db")).unwrap();
     let mut rnd = Rnd(13);
-    let row = yo(&mut rnd, 100);
+    let row = waiting(&mut rnd, 100);
     let put = || {
         let done = store.commit(&[Op::Put(row.clone())], |id| old.there(id));
         assert_eq!(done.unwrap(), [Done::Stored]);
     };
     put();
     let db = reader(dir.path(), &store);
-    db.execute_batch("SELECT yo_hold()").unwrap();
+    db.execute_batch("SELECT append_hold()").unwrap();
     let live = [(100, row.clone())].into();
     holds(&db, &live, "before");
     for _ in 0..2 {
@@ -1431,7 +1437,7 @@ fn a_held_view_keeps_a_row_that_goes_and_comes_again() {
         put();
         holds(&db, &live, "there again");
     }
-    db.execute_batch("SELECT yo_let_go()").unwrap();
+    db.execute_batch("SELECT append_let_go()").unwrap();
     holds(&db, &live, "a new view");
     store
         .commit(&[Op::Delete(100, 5)], |id| old.there(id))
@@ -1445,16 +1451,16 @@ fn a_held_view_keeps_a_row_that_goes_and_comes_again() {
 fn rows_that_come_again_leave_nothing_behind() {
     let dir = tempfile::tempdir().unwrap();
     let old = Old::open(dir.path());
-    let store = Store::open(&dir.path().join("yo.db")).unwrap();
+    let store = Store::open(&dir.path().join("append.db")).unwrap();
     let mut rnd = Rnd(17);
-    let first = yo(&mut rnd, 100);
+    let first = waiting(&mut rnd, 100);
     let of = |n: u8| {
         let mut row = first.clone();
         row.device = [0; 16];
         row.device[0] = n % 8;
         row
     };
-    let put = |row: &Yo| {
+    let put = |row: &Waiting| {
         let done = store.commit(&[Op::Put(row.clone())], |id| old.there(id));
         assert_eq!(done.unwrap(), [Done::Stored]);
     };
@@ -1466,11 +1472,11 @@ fn rows_that_come_again_leave_nothing_behind() {
     };
     let (db, holder) = (reader(dir.path(), &store), reader(dir.path(), &store));
     put(&of(0));
-    let mut held: Option<BTreeMap<u64, Yo>> = None;
+    let mut held: Option<BTreeMap<u64, Waiting>> = None;
     let mut most = 0;
     for n in 1..=1_000u32 {
         if n % 10 == 0 {
-            holder.execute_batch("SELECT yo_hold()").unwrap();
+            holder.execute_batch("SELECT append_hold()").unwrap();
             held = Some([(100, of((n - 1) as u8))].into());
             holds(&holder, held.as_ref().unwrap(), "held");
         }
@@ -1482,16 +1488,16 @@ fn rows_that_come_again_leave_nothing_behind() {
             holds(&holder, live, "still held");
         }
         if n % 10 == 5 {
-            holder.execute_batch("SELECT yo_let_go()").unwrap();
+            holder.execute_batch("SELECT append_let_go()").unwrap();
             held = None;
         }
         most = most.max(kept().0);
     }
     assert!(most <= 10, "{most} rows for one id");
-    holder.execute_batch("SELECT yo_let_go()").unwrap();
+    holder.execute_batch("SELECT append_let_go()").unwrap();
     // The next commit takes out the last.
     store
-        .commit(&[Op::Put(yo(&mut rnd, 101))], |id| old.there(id))
+        .commit(&[Op::Put(waiting(&mut rnd, 101))], |id| old.there(id))
         .unwrap();
     assert_eq!(kept(), (2, 2, 0, 0));
 }
@@ -1508,7 +1514,7 @@ fn settling_a_way_back_that_broke_off_is_all_or_nothing() {
             }
             self.0.there(id)
         }
-        fn put(&self, rows: &[(Yo, Stand)]) -> Result<()> {
+        fn put(&self, rows: &[(Waiting, Stand)]) -> Result<()> {
             if self.2 {
                 return self.0.put(rows);
             }
@@ -1529,12 +1535,12 @@ fn settling_a_way_back_that_broke_off_is_all_or_nothing() {
     let dir = root.path().join("live");
     fs::create_dir(&dir).unwrap();
     let old = Old::open(&dir);
-    let store = Store::open(&dir.join("yo.db")).unwrap();
+    let store = Store::open(&dir.join("append.db")).unwrap();
     let mut rnd = Rnd(31);
-    let rows: Vec<Yo> = (0..6).map(|n| yo(&mut rnd, 100 + n)).collect();
+    let rows: Vec<Waiting> = (0..6).map(|n| waiting(&mut rnd, 100 + n)).collect();
     let ops: Vec<Op> = rows.iter().cloned().map(Op::Put).collect();
     store.commit(&ops, |id| old.there(id)).unwrap();
-    let live: BTreeMap<u64, Yo> = rows.into_iter().map(|y| (y.id, y)).collect();
+    let live: BTreeMap<u64, Waiting> = rows.into_iter().map(|y| (y.id, y)).collect();
     let db = reader(&dir, &store);
     let mut failing = Failing(&old, Cell::new(None), false);
     store.withdraw(&failing, 6, &mut |_| ()).unwrap_err();
@@ -1543,7 +1549,7 @@ fn settling_a_way_back_that_broke_off_is_all_or_nothing() {
         let mut halfway: Vec<u64> = index.halfway.keys().copied().collect();
         halfway.sort_unstable();
         let moving: Vec<(u64, u8)> = index.rows.after(0).map(|(_, e)| (e.id, e.moving)).collect();
-        let disk = Connection::open(dir.join("yo.db")).unwrap();
+        let disk = Connection::open(dir.join("append.db")).unwrap();
         let notes: i64 = disk
             .query_row("SELECT count(*) FROM end_1", [], |r| r.get(0))
             .unwrap();
@@ -1553,13 +1559,13 @@ fn settling_a_way_back_that_broke_off_is_all_or_nothing() {
     // Three are there, and one cannot be told.
     assert_eq!((&broken.0[..], broken.2), (&[100, 101, 102, 103][..], 0));
     let mut starts = 0;
-    let mut start = |rows: &BTreeMap<u64, Yo>, what: &str| {
+    let mut start = |rows: &BTreeMap<u64, Waiting>, what: &str| {
         let to = root.path().join(starts.to_string());
         fs::create_dir(&to).unwrap();
-        for name in ["stray.db", "yo.db"] {
+        for name in ["stray.db", "append.db"] {
             copy(&dir, &to, name);
         }
-        let (old, store) = (Old::open(&to), Store::open(&to.join("yo.db")).unwrap());
+        let (old, store) = (Old::open(&to), Store::open(&to.join("append.db")).unwrap());
         store.settle(&old, &mut |_| ()).unwrap();
         holds(&reader(&to, &store), rows, what);
         starts += 1;
@@ -1601,9 +1607,9 @@ fn the_seq_of_the_last_row_is_not_given_again_after_a_start() {
         let given = |store: &Store| store.shared.index.read().unwrap().seq;
         let mut last = 0;
         for id in 100..103 {
-            let store = Store::open(&dir.path().join("yo.db")).unwrap();
+            let store = Store::open(&dir.path().join("append.db")).unwrap();
             assert_eq!(given(&store), last, "expires {expires}, before {id}");
-            let ops = [Op::Put(yo(&mut rnd, id))];
+            let ops = [Op::Put(waiting(&mut rnd, id))];
             store.commit(&ops, |id| old.there(id)).unwrap();
             if expires {
                 let ops = [Op::Delete(id, 5)];

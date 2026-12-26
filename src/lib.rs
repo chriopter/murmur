@@ -18,14 +18,14 @@ mod query;
 pub mod stray;
 mod synchronized;
 mod value;
-pub use append::{YoRows, YoState};
+pub use append::{AppendRows, AppendState};
 pub use auth::{
     Authorization, Contact, Grant, OperatorKey, from_hex, key_id_hex, new_node_key,
     new_operator_key, node_key_id,
 };
 pub use config::{
-    ClusterConfig, Config, NodeConfig, Parity, Peer, Role, SchemaSource, Table, TableDefault,
-    YoStore, check_markers,
+    AppendStore, ClusterConfig, Config, NodeConfig, Parity, Peer, Role, SchemaSource, Table,
+    TableDefault, check_markers,
 };
 pub use mesh::WIRE_VERSION;
 pub use node::{
@@ -36,10 +36,17 @@ pub use rusqlite::types::Value;
 pub use stray::Row;
 pub use value::WriteResult;
 pub type Result<T> = std::io::Result<T>;
-/// Whether the file `restored-from-backup` in this data dir is the mark of `Config::yo_store`, not that of a real backup:
-/// rows lie in `yo.db`, and only a version that knows it may start here. False without the file.
-pub fn yo_store_holds(dir: &std::path::Path) -> bool {
-    append::locks(dir)
+/// Whether the file `restored-from-backup` in this data dir is the mark of `Config::append_store`, not that of a real
+/// backup: rows lie in `append.db`, and only a version that knows it may start here.
+/// Also that of 0.7.7, whose file (`yo.db`) the start then refuses with what to do. False without the file.
+pub fn append_store_holds(dir: &std::path::Path) -> bool {
+    append::holds(dir)
+}
+/// Refuses (`PermissionDenied`) a data dir whose rows lie in the file of 0.7.7 (`yo.db`), which this version does not
+/// read. `Node::start` and `Node::join` begin with it; an application that writes to the data dir before them asks
+/// first.
+pub fn check_append_store(dir: &std::path::Path) -> Result<()> {
+    append::refuse_earlier(dir)
 }
 pub(crate) fn err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())

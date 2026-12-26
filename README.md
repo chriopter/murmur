@@ -13,13 +13,14 @@ I needed a distributed SQLite for the messenger Yo. Messages should go straight 
 
 ## Modes per table
 
-<p align="center"><img src="dev/img/modes.svg?v=008eb3a7" width="770" alt="synced: the writing node sends to the leader, the leader to all nodes. stray: the writing node keeps it, parity copies it to some nodes, files included. local: stays on the writing node."></p>
+<p align="center"><img src="dev/img/modes.svg?v=6c5b4b29" width="770" alt="synced: the writing node sends to the leader, the leader to all nodes. stray: the writing node keeps it, parity copies it to some nodes, files included; its rows lie in stray.db, or in append.db, which is optional. local: stays on the writing node."></p>
 
 - 👑 **Synced:** Raft-agreed by all nodes. Unique, slower; scales reads. E.g. user names.
 - 🕊️ **Stray:** write-once, instant local write, background copies; scales with parity (measured below), reads without. E.g. messages.
   - ⚖️ **Parity:** `parity.nodes` / `parity.share` (0.3 = 30 %), higher wins; round robin; default all nodes
   - 📍 **Placement:** `parity.zones` (eu, us); the app names nodes per write, e.g. the recipient's
   - 🔎 **Reads:** Murmur finds any record in one hop, wherever it is placed
+  - 📥 **Variant `append.db`** (optional): for rows that wait a short time, a file that is only appended to, with a fraction of the disk writes; so far for one table with six fixed columns ([guide](#a-variant-of-stray-appenddb))
 - 🏠 **Local:** node-only; scales linearly. E.g. statistics.
 
 ## Example
@@ -46,7 +47,7 @@ A messenger in three locations, sender on Frankfurt:
 
 Each server runs one node inside your app. The app talks plain SQL to its node; Murmur stores each table in its own SQLite file and the sync service carries changes to the other nodes over one mutual-TLS port.
 
-<img src="dev/img/overview-5.svg?v=1aa0ee27" width="946" alt="One node: your app on top of Murmur, which routes each table; the sync service with one mutual-TLS port to the other nodes; SQLite files app.db, stray.db and local.db.">
+<img src="dev/img/overview-5.svg?v=63acbc43" width="946" alt="One node: your app on top of Murmur, which routes each table; the sync service with one mutual-TLS port to the other nodes; SQLite files app.db, stray.db with the optional append.db beside it, and local.db.">
 
 Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ [rusqlite](https://github.com/rusqlite/rusqlite) (storage), ★ [rustls](https://github.com/rustls/rustls) (mutual TLS), ★ [tokio](https://github.com/tokio-rs/tokio) (async runtime) and ★ [tonic](https://github.com/hyperium/tonic) (node messages) (★ = existing, maintained Rust library).
 
@@ -108,7 +109,7 @@ Every option, with the four tables from the example:
 id       = "fra-1"                  # unique name in the mesh
 zone     = "eu"                     # where it stands; parity spreads over zones
 listen   = "0.0.0.0:7400"           # the one sync port, mutual TLS
-data_dir = "/var/lib/murmur"        # app.db, stray.db, local.db, Raft log
+data_dir = "/var/lib/murmur"        # app.db, stray.db (optional: append.db), local.db, Raft log
 key      = "node.key"               # own key (murmur node-key new), never copied
 # queries = 8                       # stray queries working at once, own and answered ones apart; default: twice the cores, at least 8
 
@@ -130,6 +131,7 @@ schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, body TEXT)"  #
 parity.nodes = 3                    # at least 3 copies
 parity.share = 0.3                  # or 30 % of all nodes; the higher wins
 parity.zones = 2                    # in at least 2 zones
+# a table of short-lived rows can lie in append.db: the app says so (Config::append_store)
 
 [tables.news]                       # stray without parity: every node holds every record
 type = "stray"
@@ -261,8 +263,8 @@ One `murmur.toml` per node; only `[node]` differs between nodes. The binary read
 |---|---|
 | `app.db` | synced tables |
 | `stray.db` | stray rows and their bookkeeping |
-| `yo.db` | only with `Config::yo_store`: the waiting rows of the stray table `message` |
-| `restored-from-backup` | only while `yo.db` holds rows: keeps versions that do not know `yo.db` from starting without them |
+| `append.db` | optional, beside `stray.db` (`Config::append_store`): rows of the stray table `message` |
+| `restored-from-backup` | only while `append.db` holds rows: a mark for applications whose Murmur does not know `append.db` |
 | `local.db` | local tables |
 | Raft log | the synced write log |
 | `node.key` | the node's ML-DSA-87 seed (32 bytes, mode 0600); it belongs to this machine and this data dir, never copy it |
@@ -372,32 +374,35 @@ for result in node.delete_stray_many("message", &["id-1", "id-2"], &[tok_id]).aw
 node.forget_local("message", &id)?;                       // drops only this node's copy
 ```
 
-#### Stray rows in a store that only appends
+#### A variant of stray: append.db
 
-A stray table named `message`, with the columns `id, from_node, to_node, device, received_at, envelope`, can keep its rows in `yo.db` instead of `stray.db`. That file is only appended to, and whole parts of it are dropped once their rows are gone, so a row that waits a short time and is deleted costs a fraction of the writes. It is each node's own choice; the others need not know it, and the calls for the table stay the same.
+A stray table can keep its rows in `append.db` instead of `stray.db`. That file is only appended to, and whole parts of it are dropped once their rows are gone, so a row that waits a short time and is deleted costs a fraction of the writes. The table stays a stray table: the same calls, parity and guarantees. It is each node's own choice; the others need not know it.
+
+**So far it takes one table only:** it is named `message` and has exactly the columns `id, from_node, to_node, device, received_at, envelope`. A row it cannot keep as it is (the id a decimal number, the device 32 hex digits, the envelope base64), and every row with a file, lies in `stray.db` as before.
 
 ```rust
-cfg.yo_store("message", YoStore::On)?;     // before the start: new rows go to yo.db, those in stray.db stay until they end
+cfg.append_store("message", AppendStore::On)?;  // before the start: new rows go to append.db, those in stray.db stay until they end
 let node = Node::start(cfg).await?;
 
-node.yo_state();                           // Some(YoState { on, rows, deletions, bytes }), None: nothing in yo.db
+node.append_state();                       // Some(AppendState { on, rows, deletions, bytes }), None: nothing in append.db
 node.deleted_here("message", &ids)?;       // those of these ids this node knows to be deleted, in either file
-node.yo_store_back()?;                     // while it runs: new rows go to stray.db again, the others are carried back
+node.append_store_back()?;                 // while it runs: new rows go to stray.db again, the others are carried back
 ```
 
-- **States:** `Off` is the default and creates nothing. `On` counts from a start on, never while the node runs. `Back` does at a start what `yo_store_back` does while it runs; without `yo.db` it is the same as `Off`, and `Off` with rows left in `yo.db` is the same as `Back`. Murmur does not keep the choice: the application sets it before each start.
-- **On the way back** `yo_state` counts down. No deletion of the table expires before the last row is in `stray.db`. Then `yo_state` is `None`, the mark `restored-from-backup` is gone, and the next start removes the file.
-- **The mark** `restored-from-backup` in the data dir is the one a restored backup has too, so that every version refuses to start on it. `murmur::yo_store_holds(data_dir)` says whether it is that of `yo.db`: an application that checks for the file itself lets this one through.
+- **States:** `Off` is the default and creates nothing. `On` counts from a start on, never while the node runs. `Back` does at a start what `append_store_back` does while it runs; without `append.db` it is the same as `Off`, and `Off` with rows left in `append.db` is the same as `Back`. Murmur does not keep the choice: the application sets it before each start.
+- **On the way back** `append_state` counts down. No deletion of the table expires before the last row is in `stray.db`. Then `append_state` is `None`, the mark `restored-from-backup` is gone, and the next start removes the file.
+- **The mark** `restored-from-backup` in the data dir is the one a restored backup has too. An application that refuses to start on a data dir with it is so kept from going back to a Murmur without `append.db`, which would not look at the file and start without its rows. The application has to check: an older Murmur does not always look (0.7.7 only with its own store on or in use, those before it never). `murmur::append_store_holds(data_dir)` says whether the mark is that of `append.db`; the application lets this one through.
+- **From 0.7.7,** where the file was `yo.db`: turn the store off there, wait until none is left, then update. A `yo.db` that still holds rows is refused at the start, before anything in the data dir is opened; one that ended is removed. An application that writes to the data dir before the start calls `murmur::check_append_store(data_dir)` first.
 - **The application's SQL** names the table `message`, without `stray.` before it: on `node.connection()` that is one table over both files. `stray.message` and `stray.records` show only what lies in `stray.db`.
-- **A copy of the data dir** takes the rows along with `YoRows`, from another process too, while the node writes. The order matters, since rows move from `yo.db` to `stray.db` and never the other way:
+- **A copy of the data dir** takes the rows along with `AppendRows`, from another process too, while the node writes. The order matters, since rows move from `append.db` to `stray.db` and never the other way:
 
 ```rust
-let yo = murmur::YoRows::read(data_dir)?;  // 1. yo.db as it is now
+let rows = murmur::AppendRows::read(data_dir)?;  // 1. append.db as it is now
 // 2. copy stray.db and open the copy
-yo.into_copy(&copy)?;                      // 3. the rows, as if they had always been in stray.db
+rows.into_copy(&copy)?;                          // 3. the rows, as if they had always been in stray.db
 ```
 
-The copy then reads like that of a node without `yo.db`, by any version, and needs neither `yo.db` nor the mark. Copy neither.
+The copy then reads like that of a node without `append.db`, by any version, and needs neither `append.db` nor the mark. Copy neither.
 
 #### Local: this node only
 

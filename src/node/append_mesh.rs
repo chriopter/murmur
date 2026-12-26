@@ -1,8 +1,8 @@
-// The table `message` in `yo.db` (`Config::yo_store`) on some nodes of a mesh and in `stray.db` on others.
+// The table `message` in `append.db` (`Config::append_store`) on some nodes of a mesh and in `stray.db` on others.
 use super::*;
 use crate::stray::testing::as_oy;
 use crate::stray::testing::{TRACES, trace};
-use crate::{YoStore, append};
+use crate::{AppendStore, append};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
@@ -28,8 +28,8 @@ pub(super) fn message(id: &str) -> Row {
         blob: None,
     }
 }
-// `MURM_TEST_YO_OFF`: all in `stray.db`, to see what is so without `yo.db` too.
-fn config(from: &Config, name: &str, dir: &std::path::Path, state: YoStore) -> Config {
+// `MURM_TEST_APPEND_OFF`: all in `stray.db`, to see what is so without `append.db` too.
+fn config(from: &Config, name: &str, dir: &std::path::Path, state: AppendStore) -> Config {
     let mut cfg = from.clone();
     cfg.node.id = name.into();
     cfg.node.data_dir = dir.join(name);
@@ -41,26 +41,26 @@ fn config(from: &Config, name: &str, dir: &std::path::Path, state: YoStore) -> C
         }
         .into();
     }
-    let state = if std::env::var("MURM_TEST_YO_OFF").is_ok() {
-        YoStore::Off
+    let state = if std::env::var("MURM_TEST_APPEND_OFF").is_ok() {
+        AppendStore::Off
     } else {
         state
     };
-    cfg.yo_store("message", state).unwrap();
+    cfg.append_store("message", state).unwrap();
     cfg
 }
-fn again(n: &Node, state: YoStore) -> Config {
+fn again(n: &Node, state: AppendStore) -> Config {
     let mut cfg = n.0.cfg.clone();
     cfg.node.listen = n.0.peer.addr;
-    let state = if std::env::var("MURM_TEST_YO_OFF").is_ok() {
-        YoStore::Off
+    let state = if std::env::var("MURM_TEST_APPEND_OFF").is_ok() {
+        AppendStore::Off
     } else {
         state
     };
-    cfg.yo_store("message", state).unwrap();
+    cfg.append_store("message", state).unwrap();
     cfg
 }
-pub(super) async fn mesh(states: &[(&str, YoStore)]) -> (tempfile::TempDir, Vec<Node>) {
+pub(super) async fn mesh(states: &[(&str, AppendStore)]) -> (tempfile::TempDir, Vec<Node>) {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = if as_oy() {
         super::as_oy::config()
@@ -118,8 +118,8 @@ impl Parked {
         node.id() == self.id && self.copied.lock().unwrap().is_some() && !self.go_on.load(SeqCst)
     }
 }
-/// How long a write or delete may take. Through another node than the parked one it may first ask that one, for as long as a
-/// call may take (`mesh::CALL_DEADLINE`), and twice.
+/// How long a write or delete may take. Through another node than the parked one it may first ask that one, for as long
+/// as a call may take (`mesh::CALL_DEADLINE`), and twice.
 const PARKED: Duration = Duration::from_secs(10);
 const OTHERS: Duration = Duration::from_secs(45);
 /// `None`: no answer, and it went through the parked node while that was held. Any other without an answer: `Err`.
@@ -181,16 +181,16 @@ impl Wanted {
         let n = self.below(len.max(1));
         of(self).iter().nth(n).cloned()
     }
-    /// Through any of the nodes: new rows, the same again, and deletions. Not a deleted row again: written to other nodes
-    /// than those that know of the deletion it lives there, whatever store they have.
-    /// `MURM_TEST_HOMES=changing`: a row written again names other homes than before, as no sender does.
+    /// Through any of the nodes: new rows, the same again, and deletions. Not a deleted row again: written to other
+    /// nodes than those that know of the deletion it lives there, whatever store they have. `MURM_TEST_HOMES=changing`:
+    /// a row written again names other homes than before, as no sender does.
     async fn work(&mut self, nodes: &[&Node], rounds: usize) {
         let changing = std::env::var("MURM_TEST_HOMES").is_ok_and(|v| v == "changing");
         for _ in 0..rounds {
             let mut puts = Vec::new();
             for _ in 0..12 {
                 self.next += 1;
-                // Every tenth is none of `yo.db`.
+                // Every tenth is none of `append.db`.
                 let odd = self.next.is_multiple_of(10);
                 let first = if as_oy() {
                     3_141_592_653_589_000_000
@@ -327,8 +327,8 @@ impl Wanted {
         }
         row
     }
-    /// As `store_envelope` of Oy: through one hub, for that one first and then for the one where the device fetches, which may
-    /// be away. The same again comes through the hub that took it, while that is there.
+    /// As `store_envelope` of Oy: through one hub, for that one first and then for the one where the device fetches,
+    /// which may be away. The same again comes through the hub that took it, while that is there.
     fn as_from_oy(&mut self, id: &str, nodes: &[&Node]) -> (Node, Vec<String>) {
         let at = self.below(nodes.len());
         let roster = nodes[at].0.links.store.roster();
@@ -434,8 +434,8 @@ impl Wanted {
                 let Some(last) = page.last() else { break };
                 at.pass(last.slot);
                 if let Some(p) = page.iter().find(|p| p.record.row.id == key) {
-                    let store = if p.slot > YO_SLOTS {
-                        "yo.db"
+                    let store = if p.slot > APPEND_SLOTS {
+                        "append.db"
                     } else {
                         "stray.db"
                     };
@@ -452,8 +452,8 @@ impl Wanted {
         }
         out
     }
-    /// Records of `stray.db` without their row, and rows without a record: what a collected clean-up leaves that takes a row
-    /// which came again.
+    /// Records of `stray.db` without their row, and rows without a record: what a collected clean-up leaves that takes
+    /// a row which came again.
     fn halves(nodes: &[&Node]) {
         for n in nodes {
             let db = attached(&n.0.cfg.node.data_dir).unwrap();
@@ -499,8 +499,8 @@ impl Wanted {
             for (_, from) in shown.iter().filter(|(of, _)| of == id) {
                 eprintln!("  {from}");
             }
-            if let Some(yo) = n.0.target.lock().unwrap().yo_store() {
-                eprintln!("yo.db: {}", yo.tell(id.parse().unwrap_or(0)));
+            if let Some(append) = n.0.target.lock().unwrap().append_store() {
+                eprintln!("append.db: {}", append.tell(id.parse().unwrap_or(0)));
             }
             let db = attached(&n.0.cfg.node.data_dir).unwrap();
             for sql in [
@@ -525,7 +525,8 @@ impl Wanted {
         );
         all
     }
-    /// Until each confirmed row is at two of the nodes, and no deleted one anywhere. Twice or changed: at once an error.
+    /// Until each confirmed row is at two of the nodes, and no deleted one anywhere. Twice or changed: at once an
+    /// error.
     async fn copied(&self, nodes: &[&Node], what: &str) -> Instant {
         let wait = std::env::var("MURM_TEST_WAIT").map_or(60, |s| s.parse().unwrap());
         let end = Instant::now() + Duration::from_secs(wait);
@@ -634,14 +635,14 @@ fn rows(n: &Node) -> Vec<(String, String)> {
     .collect::<rusqlite::Result<_>>()
     .unwrap()
 }
-fn in_yo(n: &Node) -> usize {
+fn in_append(n: &Node) -> usize {
     let target = n.0.target.lock().unwrap();
-    target.yo_store().map_or(0, |s| s.counts().0)
+    target.append_store().map_or(0, |s| s.counts().0)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn nodes_with_and_without_yo_db_keep_one_table() {
-    use YoStore::{Back, Off, On};
+async fn nodes_with_and_without_append_db_keep_one_table() {
+    use AppendStore::{Back, Off, On};
     let (dir, mut nodes) = mesh(&[("l", On), ("a", Off), ("b", On), ("c", Off), ("z", On)]).await;
     TRACES.lock().unwrap().insert(dir.path().into(), Vec::new());
     let mut wanted = Wanted {
@@ -653,11 +654,12 @@ async fn nodes_with_and_without_yo_db_keep_one_table() {
     wanted
         .holds(&nodes.iter().collect::<Vec<_>>(), "written")
         .await;
-    let off = std::env::var("MURM_TEST_YO_OFF").is_ok();
-    assert!(off || (in_yo(&nodes[0]) > 20 && in_yo(&nodes[4]) > 20));
-    assert_eq!(in_yo(&nodes[1]), 0);
+    let off = std::env::var("MURM_TEST_APPEND_OFF").is_ok();
+    assert!(off || (in_append(&nodes[0]) > 20 && in_append(&nodes[4]) > 20));
+    assert_eq!(in_append(&nodes[1]), 0);
     assert!(
-        !dir.path().join("a/yo.db").exists() && !dir.path().join("a").join(append::LOCK).exists()
+        !dir.path().join("a/append.db").exists()
+            && !dir.path().join("a").join(append::LOCK).exists()
     );
     // One with and one without away for a while, and back in another state.
     for (n, state) in [(2, Back), (1, On), (2, On), (1, Back), (2, Off), (1, Off)] {
@@ -685,7 +687,7 @@ async fn nodes_with_and_without_yo_db_keep_one_table() {
             }
         })
         .await
-        .expect("rows still in yo.db");
+        .expect("rows still in append.db");
     }
     // One with rows in both hands them over while the others write on.
     let z = nodes.pop().unwrap();
@@ -720,10 +722,10 @@ async fn nodes_with_and_without_yo_db_keep_one_table() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_node_hands_over_both_stores() {
     let (_dir, nodes) = mesh(&[
-        ("l", YoStore::On),
-        ("a", YoStore::Off),
-        ("b", YoStore::On),
-        ("z", YoStore::On),
+        ("l", AppendStore::On),
+        ("a", AppendStore::Off),
+        ("b", AppendStore::On),
+        ("z", AppendStore::On),
     ])
     .await;
     let [l, a, b, z] = &nodes[..] else { panic!() };
@@ -766,7 +768,7 @@ async fn a_removed_node_hands_over_both_stores() {
         .unwrap();
         done.await.unwrap().unwrap().require_stored().unwrap();
     }
-    assert_eq!((in_yo(z), rows(z).len()), (200, 300));
+    assert_eq!((in_append(z), rows(z).len()), (200, 300));
     remove_unheard(l, z, a).await;
     let wanted = Wanted {
         live: ids.into_iter().collect(),
@@ -790,8 +792,8 @@ async fn a_removed_node_hands_over_both_stores() {
 /// Killed at any step of its writer, with what the disk has then, in a mesh of three: none lost, doubled or back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_killed_at_any_step_comes_back_to_the_same_rows() {
-    use YoStore::{Back, On};
-    let (dir, mut nodes) = mesh(&[("l", On), ("a", YoStore::Off), ("b", On)]).await;
+    use AppendStore::{Back, On};
+    let (dir, mut nodes) = mesh(&[("l", On), ("a", AppendStore::Off), ("b", On)]).await;
     TRACES.lock().unwrap().insert(dir.path().into(), Vec::new());
     let mut wanted = Wanted {
         seed: seed(99),
@@ -821,8 +823,8 @@ async fn a_node_killed_at_any_step_comes_back_to_the_same_rows() {
                 for file in [
                     "stray.db",
                     "stray.db-wal",
-                    "yo.db",
-                    "yo.db-wal",
+                    "append.db",
+                    "append.db-wal",
                     append::LOCK,
                 ] {
                     if data.join(file).exists() {
@@ -875,7 +877,7 @@ async fn a_node_killed_at_any_step_comes_back_to_the_same_rows() {
         }
         drop(b);
         if has {
-            for file in ["stray.db", "yo.db"] {
+            for file in ["stray.db", "append.db"] {
                 for end in ["", "-wal", "-shm"] {
                     let _ = std::fs::remove_file(data.join(format!("{file}{end}")));
                 }
@@ -916,12 +918,12 @@ async fn a_node_killed_at_any_step_comes_back_to_the_same_rows() {
     }
 }
 
-/// Normal rows, each with one address, some delivered again, on nodes that write rows of `stray.db` all the time: whoever
-/// reads the table meanwhile, all of it or one device, sees no id twice, each row from its confirmation on, and none after
-/// its deletion is confirmed.
+/// Normal rows, each with one address, some delivered again, on nodes that write rows of `stray.db` all the time:
+/// whoever reads the table meanwhile, all of it or one device, sees no id twice, each row from its confirmation on, and
+/// none after its deletion is confirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readers_see_one_table_while_rows_come_and_go() {
-    let (dir, nodes) = mesh(&[("l", YoStore::On), ("a", YoStore::On)]).await;
+    let (dir, nodes) = mesh(&[("l", AppendStore::On), ("a", AppendStore::On)]).await;
     TRACES.lock().unwrap().insert(dir.path().into(), Vec::new());
     // Confirmed, and not about to be deleted; and deleted for good.
     let live = Arc::new(Mutex::new(BTreeSet::<String>::new()));
@@ -1052,9 +1054,9 @@ async fn readers_see_one_table_while_rows_come_and_go() {
         reads.push(r.join().unwrap());
     }
     eprintln!(
-        "reads {reads:?}, in yo.db {} and {}",
-        in_yo(&nodes[0]),
-        in_yo(&nodes[1])
+        "reads {reads:?}, in append.db {} and {}",
+        in_append(&nodes[0]),
+        in_append(&nodes[1])
     );
     assert!(reads.iter().all(|n| *n > 20), "{reads:?}");
     // Each in the store it belongs to.
@@ -1064,7 +1066,10 @@ async fn readers_see_one_table_while_rows_come_and_go() {
         .iter()
         .filter(|id| !id.starts_with('x'))
         .count();
-    assert_eq!((in_yo(&nodes[0]), in_yo(&nodes[1])), (numbers, numbers));
+    assert_eq!(
+        (in_append(&nodes[0]), in_append(&nodes[1])),
+        (numbers, numbers)
+    );
     for n in &nodes {
         n.stop().await.unwrap();
     }
@@ -1094,7 +1099,7 @@ async fn until_at_both(nodes: &[Node], ids: &[String]) {
 /// living copy of the other holder too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_power_cut_at_one_holder_ends_no_row_at_the_other() {
-    use YoStore::{Off, On};
+    use AppendStore::{Off, On};
     let ids: Vec<String> = (1..5).map(|n| n.to_string()).collect();
     let mut after = Vec::new();
     for state in [Off, On] {
@@ -1165,8 +1170,8 @@ async fn a_power_cut_at_one_holder_ends_no_row_at_the_other() {
             for file in [
                 "stray.db",
                 "stray.db-wal",
-                "yo.db",
-                "yo.db-wal",
+                "append.db",
+                "append.db-wal",
                 append::LOCK,
             ] {
                 if data.join(file).exists() {
@@ -1190,7 +1195,7 @@ async fn a_power_cut_at_one_holder_ends_no_row_at_the_other() {
             cut(other, &b, 0);
         }
         drop(b);
-        for file in ["stray.db", "yo.db"] {
+        for file in ["stray.db", "append.db"] {
             for end in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(data.join(format!("{file}{end}")));
             }
@@ -1213,11 +1218,11 @@ async fn a_power_cut_at_one_holder_ends_no_row_at_the_other() {
     assert_eq!(after[1], (On, 4, 4));
 }
 
-/// What the application asks and says while the node runs (`deleted_here`, `yo_state`, `yo_store_back`, `yo_store_holds`,
-/// `YoRows` from beside it), from the start with `On` until the file is gone.
+/// What the application asks and says while the node runs (`deleted_here`, `append_state`, `append_store_back`,
+/// `append_store_holds`, `AppendRows` from beside it), from the start with `On` until the file is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_application_turns_yo_db_off_while_the_node_runs() {
-    use YoStore::{Back, Off, On};
+async fn an_application_turns_append_db_off_while_the_node_runs() {
+    use AppendStore::{Back, Off, On};
     let (dir, mut nodes) = mesh(&[("l", Off), ("a", Off)]).await;
     let path = dir.path().join("a");
     let ids = |from: u64, to: u64| (from..to).map(|n| n.to_string()).collect::<Vec<_>>();
@@ -1238,9 +1243,9 @@ async fn an_application_turns_yo_db_off_while_the_node_runs() {
     // Off: nothing of it is there, and off again changes nothing.
     put(&nodes[1], &ids(1, 4)).await;
     nodes[1].delete_stray("message", "2").await.unwrap();
-    nodes[1].yo_store_back().unwrap();
-    assert!(nodes[1].yo_state().is_none() && !path.join("yo.db").exists());
-    assert!(!crate::yo_store_holds(&path));
+    nodes[1].append_store_back().unwrap();
+    assert!(nodes[1].append_state().is_none() && !path.join("append.db").exists());
+    assert!(!crate::append_store_holds(&path));
 
     restart(&mut nodes, On).await;
     let a = &nodes[1];
@@ -1248,9 +1253,9 @@ async fn an_application_turns_yo_db_off_while_the_node_runs() {
     for id in ["3", "11", "12"] {
         a.delete_stray("message", id).await.unwrap();
     }
-    let state = a.yo_state().unwrap();
+    let state = a.append_state().unwrap();
     assert_eq!((state.on, state.rows, state.deletions), (true, 28, 2));
-    assert!(state.bytes > 0 && crate::yo_store_holds(&path));
+    assert!(state.bytes > 0 && crate::append_store_holds(&path));
     // In either store, in no order; an unknown one is not named, and one that is no decimal number does no harm.
     let asked: Vec<String> = ["1", "2", "3", "10", "11", "12", "77", "x"]
         .map(String::from)
@@ -1262,10 +1267,10 @@ async fn an_application_turns_yo_db_off_while_the_node_runs() {
     };
     assert_eq!(deleted(a), ["11", "12", "2", "3"]);
     assert!(a.deleted_here("nowhere", &asked).is_err());
-    let held = crate::YoRows::read(&path).unwrap();
+    let held = crate::AppendRows::read(&path).unwrap();
 
-    a.yo_store_back().unwrap();
-    assert!(a.yo_state().is_none_or(|s| !s.on));
+    a.append_store_back().unwrap();
+    assert!(a.append_state().is_none_or(|s| !s.on));
     put(a, &ids(50, 53)).await;
     {
         let db = a.connection().unwrap();
@@ -1274,14 +1279,18 @@ async fn an_application_turns_yo_db_off_while_the_node_runs() {
         assert_eq!(n, 3, "new rows go to stray.db at once");
     }
     let end = Instant::now() + Duration::from_secs(20);
-    while a.yo_state().is_some() {
-        assert!(Instant::now() < end, "never all back: {:?}", a.yo_state());
+    while a.append_state().is_some() {
+        assert!(
+            Instant::now() < end,
+            "never all back: {:?}",
+            a.append_state()
+        );
         assert_eq!(deleted(a), ["11", "12", "2", "3"]);
         assert_eq!(rows(a).len(), 32);
         sleep(Duration::from_millis(50)).await;
     }
-    assert!(!crate::yo_store_holds(&path));
-    a.yo_store_back().unwrap();
+    assert!(!crate::append_store_holds(&path));
+    a.append_store_back().unwrap();
     // Read before the way back, copied after it: each is there already.
     let copy = dir.path().join("copy.db");
     let db = a.connection().unwrap();
@@ -1296,7 +1305,7 @@ async fn an_application_turns_yo_db_off_while_the_node_runs() {
     assert_eq!(n, 32);
     let all = rows(a);
     restart(&mut nodes, Back).await;
-    assert!(!path.join("yo.db").exists() && nodes[1].yo_state().is_none());
+    assert!(!path.join("append.db").exists() && nodes[1].append_state().is_none());
     assert_eq!(rows(&nodes[1]), all);
     assert_eq!(deleted(&nodes[1]), ["11", "12", "2", "3"]);
     for n in &nodes {

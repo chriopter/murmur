@@ -1,9 +1,10 @@
-//! A store for small rows that wait a short time (the stray table `message`), which only appends (`Config::yo_store`).
+//! A store for small rows that wait a short time (the stray table `message`), which only appends
+//! (`Config::append_store`).
 //!
-//! `yo.db` has a table of rows, one of ends and one of stands (who has which copy, `stand`) for each segment (an hour, or
-//! 50 MB). Nothing on the disk is an index: all that finds a row is in memory (`Index`), built at the start. A commit is
-//! synced before it is answered. Whoever reads goes to the index and, for the envelope alone, to the file by a connection
-//! of its own: nobody who reads waits for the writer, nor for its fsync.
+//! `append.db` has a table of rows, one of ends and one of stands (who has which copy, `stand`) for each segment (an
+//! hour, or 50 MB). Nothing on the disk is an index: all that finds a row is in memory (`Index`), built at the start. A
+//! commit is synced before it is answered. Whoever reads goes to the index and, for the envelope alone, to the file by
+//! a connection of its own: nobody who reads waits for the writer, nor for its fsync.
 //!
 //! SQL sees the rows of this store and those of `stray.db` as one table `message` (`attach`).
 use crate::{Result, err, stray::Lane};
@@ -30,7 +31,7 @@ use std::{
 
 const SEGMENT_BYTES: u64 = 50 << 20;
 const SEGMENT_SECS: i64 = 3600;
-/// The one table whose rows may lie here (`Config::yo_store`).
+/// The one table whose rows may lie here (`Config::append_store`).
 pub(crate) const TABLE_NAME: &str = "message";
 pub(crate) fn table_name() -> &'static str {
     #[cfg(test)]
@@ -57,7 +58,7 @@ pub struct Place {
     pub aliases: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Yo {
+pub struct Waiting {
     pub id: u64,
     pub device: [u8; 16],
     pub place: Place,
@@ -67,7 +68,7 @@ pub struct Yo {
 }
 #[derive(Clone, Debug)]
 pub enum Op {
-    Put(Yo),
+    Put(Waiting),
     /// At this second. Kept also for an id that is not here (yet).
     Delete(u64, i64),
     /// The copy of a deletion another member has.
@@ -430,7 +431,7 @@ impl Index {
 
 struct Shared {
     path: PathBuf,
-    /// New rows come here (`YoStore::On`).
+    /// New rows come here (`AppendStore::On`).
     on: AtomicBool,
     /// The file was emptied: nothing of it counts any more.
     void: AtomicBool,
@@ -510,7 +511,7 @@ pub type Step<'a> = &'a mut dyn FnMut(&'static str);
 /// owed for it.
 pub trait Stray {
     fn there(&self, id: u64) -> Result<There>;
-    fn put(&self, rows: &[(Yo, Stand)]) -> Result<()>;
+    fn put(&self, rows: &[(Waiting, Stand)]) -> Result<()>;
     fn delete(&self, ends: &[(Tomb, Stand)]) -> Result<()>;
     /// Queues what it has under these ids for a check with all their holders, on the disk when this returns.
     fn ask_holders(&self, ids: &[u64]) -> Result<()>;
@@ -679,7 +680,7 @@ impl Store {
             let mut s = w
                 .db
                 .prepare(&format!(
-                    "SELECT seq,id,device,place,received_at,written,length(envelope),substr(envelope,1,3) FROM yo_{n}"
+                    "SELECT seq,id,device,place,received_at,written,length(envelope),substr(envelope,1,3) FROM row_{n}"
                 ))
                 .map_err(err)?;
             let mut rows = s.query([]).map_err(err)?;
@@ -747,7 +748,7 @@ impl Store {
         w.rotate(&self.shared)?;
         let open = w.open;
         let mut done = Vec::new();
-        let mut puts: BTreeMap<u64, (&Yo, u16)> = BTreeMap::new();
+        let mut puts: BTreeMap<u64, (&Waiting, u16)> = BTreeMap::new();
         let mut ends: BTreeMap<u64, NewEnd> = BTreeMap::new();
         // Deleted again, later: which end, and since when now.
         let mut later: BTreeMap<u64, i64> = BTreeMap::new();
@@ -765,7 +766,7 @@ impl Store {
             let mut last = index.seq;
             for (op, debt) in ops {
                 let (id, end) = match op {
-                    Op::Put(yo) => (yo.id, None),
+                    Op::Put(row) => (row.id, None),
                     Op::Delete(id, at) => (*id, Some((*at, None))),
                     Op::Bury(tomb) => (tomb.id, Some((tomb.at, Some(tomb)))),
                 };
@@ -785,15 +786,15 @@ impl Store {
                     _ => None,
                 };
                 let fits = match op {
-                    Op::Put(yo) => {
-                        lies.is_none_or(|n| places.same(n, Some(&yo.place)))
+                    Op::Put(row) => {
+                        lies.is_none_or(|n| places.same(n, Some(&row.place)))
                             && match before {
                                 State::Row(seq) => match puts.get(&seq) {
-                                    Some((other, _)) => same(yo, other),
+                                    Some((other, _)) => same(row, other),
                                     None => {
                                         let segment = index.rows.get(seq).unwrap().segment;
                                         self.lying(&w.db, &index, segment, seq as i64)?
-                                            .is_some_and(|other| same(yo, &other))
+                                            .is_some_and(|other| same(row, &other))
                                     }
                                 },
                                 _ => true,
@@ -835,8 +836,8 @@ impl Store {
                     _ => Done::Buried,
                 });
                 match (before, op, end) {
-                    (State::New, Op::Put(yo), _) => {
-                        puts.insert(seq, (yo, places.number(&yo.place)));
+                    (State::New, Op::Put(row), _) => {
+                        puts.insert(seq, (row, places.number(&row.place)));
                     }
                     (State::New, _, Some((at, tomb))) => {
                         let end = NewEnd {
@@ -852,7 +853,7 @@ impl Store {
                     }
                     (State::Row(_), _, Some((at, _))) => {
                         let (place, written, segment) = match puts.get(&seq) {
-                            Some((yo, place)) => (*place, yo.written, open),
+                            Some((row, place)) => (*place, row.written, open),
                             None => {
                                 let e = index.rows.get(seq).unwrap();
                                 (e.place, e.written, e.segment)
@@ -900,17 +901,17 @@ impl Store {
             )
             .map_err(err)?;
         }
-        for (seq, (yo, place)) in &puts {
-            tx.prepare_cached(&format!("INSERT INTO yo_{open} VALUES(?,?,?,?,?,?,?)"))
+        for (seq, (row, place)) in &puts {
+            tx.prepare_cached(&format!("INSERT INTO row_{open} VALUES(?,?,?,?,?,?,?)"))
                 .and_then(|mut s| {
                     s.execute(params![
                         *seq as i64,
-                        yo.id as i64,
-                        yo.device,
+                        row.id as i64,
+                        row.device,
                         place,
-                        yo.received_at,
-                        yo.written,
-                        yo.envelope
+                        row.received_at,
+                        row.written,
+                        row.envelope
                     ])
                 })
                 .map_err(err)?;
@@ -968,15 +969,15 @@ impl Store {
             index.places.push(place.clone());
             w.places.insert(place, n);
         }
-        for (seq, (yo, place)) in puts {
+        for (seq, (row, place)) in puts {
             let mut start = [0; 3];
-            let n = yo.envelope.len().min(3);
-            start[..n].copy_from_slice(&yo.envelope[..n]);
+            let n = row.envelope.len().min(3);
+            start[..n].copy_from_slice(&row.envelope[..n]);
             let entry = Entry {
-                id: yo.id,
-                received_at: yo.received_at,
-                written: yo.written,
-                device: index.device(yo.device),
+                id: row.id,
+                received_at: row.received_at,
+                written: row.written,
+                device: index.device(row.device),
                 dead: 0,
                 segment: open,
                 stand: 0,
@@ -984,7 +985,7 @@ impl Store {
                 offset: offset(seq),
                 moving: HERE,
                 start,
-                bytes: yo.envelope.len() as u32,
+                bytes: row.envelope.len() as u32,
             };
             index.insert(seq, entry);
         }
@@ -1118,7 +1119,7 @@ impl Store {
             purged.push(seq);
             for (segment, rows) in &segments {
                 if *rows {
-                    tx.prepare_cached(&format!("DELETE FROM yo_{segment} WHERE seq=?"))
+                    tx.prepare_cached(&format!("DELETE FROM row_{segment} WHERE seq=?"))
                         .and_then(|mut s| s.execute([seq as i64]))
                         .map_err(err)?;
                 }
@@ -1166,7 +1167,7 @@ impl Store {
         'all: loop {
             let some: Vec<i64> = tx
                 .prepare_cached(&format!(
-                    "SELECT seq FROM yo_{n} WHERE seq>? ORDER BY seq LIMIT {PIECE}"
+                    "SELECT seq FROM row_{n} WHERE seq>? ORDER BY seq LIMIT {PIECE}"
                 ))
                 .and_then(|mut s| s.query_map([w.upto as i64], |r| r.get(0))?.collect())
                 .map_err(err)?;
@@ -1185,7 +1186,7 @@ impl Store {
                         break 'all;
                     }
                     tx.prepare_cached(&format!(
-                        "INSERT INTO yo_{open} SELECT * FROM yo_{n} WHERE seq=?"
+                        "INSERT INTO row_{open} SELECT * FROM row_{n} WHERE seq=?"
                     ))
                     .and_then(|mut s| s.execute([seq]))
                     .map_err(err)?;
@@ -1238,14 +1239,14 @@ impl Store {
         while left {
             let some: Vec<i64> = tx
                 .prepare_cached(&format!(
-                    "SELECT seq FROM yo_{n} ORDER BY seq LIMIT {}",
+                    "SELECT seq FROM row_{n} ORDER BY seq LIMIT {}",
                     PIECE.min(16)
                 ))
                 .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
                 .map_err(err)?;
             left = !some.is_empty();
             for seq in some {
-                tx.prepare_cached(&format!("DELETE FROM yo_{n} WHERE seq=?"))
+                tx.prepare_cached(&format!("DELETE FROM row_{n} WHERE seq=?"))
                     .and_then(|mut s| s.execute([seq]))
                     .map_err(err)?;
             }
@@ -1306,7 +1307,7 @@ impl Store {
         }
         if !left {
             tx.execute_batch(&format!(
-                "DROP TABLE yo_{n}; DROP TABLE end_{n}; DROP TABLE stand_{n}; DELETE FROM segment WHERE n={n}"
+                "DROP TABLE row_{n}; DROP TABLE end_{n}; DROP TABLE stand_{n}; DELETE FROM segment WHERE n={n}"
             ))
             .map_err(err)?;
         }
@@ -1371,7 +1372,7 @@ impl Store {
                     index.segments.get(segment).is_some_and(|s| s.rows > 0)
                 };
                 if has {
-                    tx.prepare_cached(&format!("DELETE FROM yo_{segment} WHERE seq=?"))
+                    tx.prepare_cached(&format!("DELETE FROM row_{segment} WHERE seq=?"))
                         .and_then(|mut s| s.execute([*seq as i64]))
                         .map_err(err)?;
                 }
@@ -1576,7 +1577,7 @@ impl Store {
                 continue;
             }
             let index = self.shared.index.read().unwrap();
-            let yo = Yo {
+            let row = Waiting {
                 id: e.id,
                 device: index.devices[e.device as usize],
                 place: index.places[usize::from(e.place)].clone(),
@@ -1584,7 +1585,7 @@ impl Store {
                 written: e.written,
                 envelope: envelope(&w.db, e.segment, *seq).map_err(err)?,
             };
-            out.push((yo, index.stand(*seq).cloned().unwrap_or_default()));
+            out.push((row, index.stand(*seq).cloned().unwrap_or_default()));
         }
         let tombs: Vec<(Tomb, Stand)> = {
             let index = self.shared.index.read().unwrap();
@@ -1700,8 +1701,8 @@ impl Store {
                 }
                 let index = self.shared.index.read().unwrap();
                 for from in &segments {
-                    if let Some(yo) = self.lying(&w.db, &index, *from, seq)? {
-                        again.push((yo, all()));
+                    if let Some(row) = self.lying(&w.db, &index, *from, seq)? {
+                        again.push((row, all()));
                         break;
                     }
                 }
@@ -1764,8 +1765,8 @@ impl Store {
     pub(crate) fn set_void(&self) {
         self.shared.void.store(true, SeqCst);
     }
-    /// What is here still (`Node::yo_state`). It waits for no commit.
-    pub(crate) fn state(&self) -> Option<YoState> {
+    /// What is here still (`Node::append_state`). It waits for no commit.
+    pub(crate) fn state(&self) -> Option<AppendState> {
         if self.void() {
             return None;
         }
@@ -1779,21 +1780,27 @@ impl Store {
             path.push(end);
             std::fs::metadata(path).map_or(0, |m| m.len())
         };
-        Some(YoState {
+        Some(AppendState {
             on: self.on(),
             rows,
             deletions,
             bytes: size("") + size("-wal"),
         })
     }
-    fn lying(&self, db: &Connection, index: &Index, segment: u32, seq: i64) -> Result<Option<Yo>> {
+    fn lying(
+        &self,
+        db: &Connection,
+        index: &Index,
+        segment: u32,
+        seq: i64,
+    ) -> Result<Option<Waiting>> {
         db.query_row(
             &format!(
-                "SELECT device,place,received_at,written,envelope,id FROM yo_{segment} WHERE seq=?"
+                "SELECT device,place,received_at,written,envelope,id FROM row_{segment} WHERE seq=?"
             ),
             [seq],
             |r| {
-                Ok(Yo {
+                Ok(Waiting {
                     id: r.get::<_, i64>(5)? as u64,
                     device: r.get(0)?,
                     place: index.places[usize::from(r.get::<_, u16>(1)?)].clone(),
@@ -1812,7 +1819,7 @@ impl Store {
         after: u64,
         limit: usize,
         whole: Option<&Connection>,
-    ) -> Result<Vec<(u64, Yo)>> {
+    ) -> Result<Vec<(u64, Waiting)>> {
         let index = self.shared.index.read().unwrap();
         let rows: Vec<_> = index
             .rows
@@ -1820,7 +1827,7 @@ impl Store {
             .filter(|(_, e)| e.dead == 0)
             .take(limit)
             .map(|(seq, e)| {
-                let yo = Yo {
+                let row = Waiting {
                     id: e.id,
                     device: index.devices[e.device as usize],
                     place: index.places[usize::from(e.place)].clone(),
@@ -1828,16 +1835,16 @@ impl Store {
                     written: e.written,
                     envelope: Vec::new(),
                 };
-                (seq, e.segment, yo)
+                (seq, e.segment, row)
             })
             .collect();
         drop(index);
         rows.into_iter()
-            .map(|(seq, segment, mut yo)| {
+            .map(|(seq, segment, mut row)| {
                 if let Some(db) = whole {
-                    yo.envelope = envelope(db, segment, seq).map_err(err)?;
+                    row.envelope = envelope(db, segment, seq).map_err(err)?;
                 }
-                Ok((seq, yo))
+                Ok((seq, row))
             })
             .collect()
     }
@@ -1877,32 +1884,35 @@ impl Store {
             open: Default::default(),
         });
         db.create_module(
-            "yo_store",
-            const { &rusqlite::vtab::Module::<YoTable>::read_only_module() },
+            "append_store",
+            const { &rusqlite::vtab::Module::<AppendTable>::read_only_module() },
             Some(seen.clone()),
         )
         .map_err(err)?;
         // Whether the id is deleted: `records.deleted` of those of this store.
         use rusqlite::functions::FunctionFlags as F;
         let shared = self.shared.clone();
-        db.create_scalar_function("yo_gone", 1, F::SQLITE_UTF8, move |c| {
+        db.create_scalar_function("append_gone", 1, F::SQLITE_UTF8, move |c| {
             let id = c.get_raw(0).as_str().ok().and_then(number);
             Ok(id.is_some_and(|id| shared.index.read().unwrap().gone.contains_key(&id)))
         })
         .map_err(err)?;
         // All statements between the two see one state.
         let held = seen.clone();
-        db.create_scalar_function("yo_hold", 0, F::SQLITE_DIRECTONLY, move |_| {
+        db.create_scalar_function("append_hold", 0, F::SQLITE_DIRECTONLY, move |_| {
             held.pin().map(|_| rusqlite::types::Null)
         })
         .and_then(|()| {
-            db.create_scalar_function("yo_let_go", 0, F::SQLITE_DIRECTONLY, move |_| {
+            db.create_scalar_function("append_let_go", 0, F::SQLITE_DIRECTONLY, move |_| {
                 seen.unpin();
                 Ok(rusqlite::types::Null)
             })
         })
         .map_err(err)?;
-        let sql = format!("CREATE VIRTUAL TABLE temp.{} USING yo_store", table_name());
+        let sql = format!(
+            "CREATE VIRTUAL TABLE temp.{} USING append_store",
+            table_name()
+        );
         db.execute_batch(&sql).map_err(err)
     }
 }
@@ -1917,9 +1927,9 @@ impl Index {
     }
 }
 /// The same contents. When it was written is none of them, as in `Target::merge`.
-fn same(a: &Yo, b: &Yo) -> bool {
-    let what = |y: &Yo| (y.device, y.received_at);
-    let whom = |y: &Yo| (y.place.from.clone(), y.place.to.clone());
+fn same(a: &Waiting, b: &Waiting) -> bool {
+    let what = |y: &Waiting| (y.device, y.received_at);
+    let whom = |y: &Waiting| (y.place.from.clone(), y.place.to.clone());
     what(a) == what(b) && whom(a) == whom(b) && a.envelope == b.envelope
 }
 const VOID: &str = "void";
@@ -1985,7 +1995,7 @@ impl Writer {
         let tx = self.db.transaction().map_err(err)?;
         tx.execute_batch(&format!(
                 "INSERT INTO segment VALUES({n},{now},{given},0);
-                 CREATE TABLE yo_{n}(seq INTEGER PRIMARY KEY, id INTEGER NOT NULL, device BLOB NOT NULL, place INTEGER NOT NULL,
+                 CREATE TABLE row_{n}(seq INTEGER PRIMARY KEY, id INTEGER NOT NULL, device BLOB NOT NULL, place INTEGER NOT NULL,
                   received_at INTEGER NOT NULL, written INTEGER NOT NULL, envelope BLOB NOT NULL);
                  CREATE TABLE end_{n}(seq INTEGER PRIMARY KEY, id INTEGER NOT NULL, at INTEGER NOT NULL, kind INTEGER NOT NULL,
                   place INTEGER, written INTEGER NOT NULL, segment INTEGER);
@@ -2038,7 +2048,7 @@ impl Writer {
 }
 
 fn envelope(db: &Connection, segment: u32, seq: u64) -> rusqlite::Result<Vec<u8>> {
-    db.prepare_cached(&format!("SELECT envelope FROM yo_{segment} WHERE seq=?"))?
+    db.prepare_cached(&format!("SELECT envelope FROM row_{segment} WHERE seq=?"))?
         .query_row([seq as i64], |r| r.get(0))
 }
 /// An id as Oy writes it; any other text is none of this store's.
@@ -2095,11 +2105,11 @@ fn from_text((text, digits): (u64, u8)) -> u64 {
 }
 
 #[repr(C)]
-struct YoTable {
+struct AppendTable {
     base: ffi::sqlite3_vtab,
     seen: Arc<Seen>,
 }
-impl std::ops::Deref for YoTable {
+impl std::ops::Deref for AppendTable {
     type Target = Seen;
     fn deref(&self) -> &Seen {
         &self.seen
@@ -2111,7 +2121,7 @@ struct Seen {
     stray: PathBuf,
     /// For envelopes and the rows of `stray.db`; opened with the first.
     reader: std::cell::OnceCell<Connection>,
-    /// Open cursors (and `yo_hold`), and what they all see: one statement, one state of both stores.
+    /// Open cursors (and `append_hold`), and what they all see: one statement, one state of both stores.
     open: Cell<(usize, View)>,
 }
 #[derive(Clone, Copy, Default)]
@@ -2121,7 +2131,7 @@ struct View {
     both: bool,
 }
 // SAFETY: SQLite uses a table and a function by the connection they belong to only, one thread at a time.
-unsafe impl Send for YoTable {}
+unsafe impl Send for AppendTable {}
 unsafe impl Send for Seen {}
 unsafe impl Sync for Seen {}
 impl std::panic::RefUnwindSafe for Seen {}
@@ -2142,7 +2152,7 @@ impl Seen {
         let db = Connection::open(&self.shared.path)?;
         db.set_prepared_statement_cache_capacity(32);
         // Mapped: pages come from the system's cache without a copy, and the memory is the system's to take back.
-        let mapped: i64 = std::env::var("YO_MMAP").map_or(4 << 30, |m| m.parse().unwrap_or(0));
+        let mapped: i64 = std::env::var("MURM_MMAP").map_or(4 << 30, |m| m.parse().unwrap_or(0));
         db.pragma_update(None, "mmap_size", mapped)?;
         db.execute_batch(
             "PRAGMA query_only=1; PRAGMA cache_size=-256; PRAGMA wal_autocheckpoint=0; PRAGMA busy_timeout=5000",
@@ -2202,9 +2212,9 @@ const ALL: i32 = 0;
 const BY_ID: i32 = 1;
 const BY_DEVICE: i32 = 2;
 const BEFORE: i32 = 3;
-unsafe impl VTab for YoTable {
+unsafe impl VTab for AppendTable {
     type Aux = Arc<Seen>;
-    type Cursor<'a> = YoCursor<'a>;
+    type Cursor<'a> = AppendCursor<'a>;
     fn connect(
         _: &mut VTabConnection,
         aux: Option<&Self::Aux>,
@@ -2263,8 +2273,8 @@ unsafe impl VTab for YoTable {
         info.set_estimated_rows(rows);
         Ok(true)
     }
-    fn open<'a>(&'a self) -> rusqlite::Result<YoCursor<'a>> {
-        Ok(YoCursor {
+    fn open<'a>(&'a self) -> rusqlite::Result<AppendCursor<'a>> {
+        Ok(AppendCursor {
             base: Default::default(),
             table: self,
             pinned: false,
@@ -2281,15 +2291,15 @@ unsafe impl VTab for YoTable {
         })
     }
 }
-impl rusqlite::vtab::CreateVTab for YoTable {
+impl rusqlite::vtab::CreateVTab for AppendTable {
     const KIND: rusqlite::vtab::VTabKind = rusqlite::vtab::VTabKind::Default;
 }
 /// So many rows at a time: whoever wants the first alone does not pay for all.
 const PART: std::ops::Range<usize> = 8..256;
 #[repr(C)]
-struct YoCursor<'a> {
+struct AppendCursor<'a> {
     base: ffi::sqlite3_vtab_cursor,
-    table: &'a YoTable,
+    table: &'a AppendTable,
     pinned: bool,
     view: View,
     plan: i32,
@@ -2326,7 +2336,7 @@ struct Lying {
     device: Option<String>,
     received_at: Option<i64>,
 }
-impl YoCursor<'_> {
+impl AppendCursor<'_> {
     fn more_here(&mut self) -> rusqlite::Result<()> {
         while self.here.rows.is_empty()
             && let Some(from) = self.next.take()
@@ -2445,7 +2455,7 @@ impl YoCursor<'_> {
         segment: u32,
         take: impl FnOnce(&[u8]) -> rusqlite::Result<()>,
     ) -> rusqlite::Result<()> {
-        let sql = format!("SELECT envelope FROM main.yo_{segment} WHERE seq=?");
+        let sql = format!("SELECT envelope FROM main.row_{segment} WHERE seq=?");
         let mut s = self.table.reader()?.prepare_cached(&sql)?;
         let mut rows = s.query([seq as i64])?;
         take(
@@ -2464,14 +2474,14 @@ impl YoCursor<'_> {
         }
     }
 }
-impl Drop for YoCursor<'_> {
+impl Drop for AppendCursor<'_> {
     fn drop(&mut self) {
         if self.pinned {
             self.table.unpin();
         }
     }
 }
-unsafe impl VTabCursor for YoCursor<'_> {
+unsafe impl VTabCursor for AppendCursor<'_> {
     fn filter(&mut self, plan: i32, _: Option<&CStr>, args: &Filters<'_>) -> rusqlite::Result<()> {
         if !self.pinned {
             self.view = self.table.pin()?;
@@ -2642,7 +2652,7 @@ pub struct WriteThread {
     writer: Option<std::thread::JoinHandle<()>>,
     _copier: Copier,
 }
-/// Brings the WAL into `yo.db`: at 8 MB, or a minute after the last time.
+/// Brings the WAL into `append.db`: at 8 MB, or a minute after the last time.
 pub struct Copier {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -2671,7 +2681,7 @@ impl Copier {
                 }
             }
         };
-        let thread = std::thread::Builder::new().name("yo-copier".into());
+        let thread = std::thread::Builder::new().name("append-copier".into());
         Ok(Self {
             stop,
             thread: Some(thread.spawn(run)?),
@@ -2738,10 +2748,53 @@ impl Drop for WriteThread {
     }
 }
 
-/// The mark that keeps every released version from starting on a data dir whose rows are in `yo.db`: each refuses one
-/// that has this file, for good (exit 78). Written and synced before the first row, gone after the last.
+/// The mark that keeps an application of before from starting on a data dir whose rows are in `append.db`: one that
+/// refuses a restored backup refuses a data dir with this file. Written and synced before the first row, gone after the
+/// last.
 pub const LOCK: &str = "restored-from-backup";
-const LOCK_TEXT: &str = "yo.db holds waiting Yos an older version does not know: `oy yo-store off` first. Not a backup.\n";
+/// Never the text of a version whose file has another name: that one would take the mark for its own, find none of its
+/// rows, and remove it.
+const LOCK_TEXT: &str = "Not a backup: append.db holds rows that a version without it does not read. Turn that store off first, \
+    with the version that wrote it.\n";
+/// The store of 0.7.7, and the text of its mark.
+const EARLIER: &str = "yo.db";
+pub(crate) const EARLIER_TEXT: &str = "yo.db holds waiting Yos an older version does not know: `oy yo-store off` first. Not a backup.\n";
+/// Refuses, for good and with nothing changed, a data dir whose rows lie in the file of 0.7.7: this version does not
+/// read it, and without them it must not start, nor make an archive.
+pub(crate) fn refuse_earlier(dir: &Path) -> Result<()> {
+    if copy::reading(&dir.join(EARLIER))?.is_none() {
+        return Ok(());
+    }
+    Err(crate::refused(format!(
+        "{} holds rows, and this version of Murmur does not read that file (append.db took its place). Nothing was changed \
+         and nothing is lost: run the version from before (0.7.7) on this data dir again, turn its store off, wait until it \
+         says that none is left there, and update after that. Do not delete the file, nor the data dir",
+        dir.join(EARLIER).display()
+    )))
+}
+/// What 0.7.7 leaves once its store is off: an ended file, and its mark if it was killed just before that went.
+pub(crate) fn remove_earlier(dir: &Path) -> Result<()> {
+    refuse_earlier(dir)?;
+    remove(dir, EARLIER)?;
+    if marked(dir, EARLIER_TEXT) {
+        std::fs::remove_file(dir.join(LOCK))?;
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+/// The file with its WAL, if they are there.
+pub(crate) fn remove(dir: &Path, name: &str) -> Result<()> {
+    for end in ["", "-wal", "-shm"] {
+        match std::fs::remove_file(dir.join(format!("{name}{end}"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+fn marked(dir: &Path, text: &str) -> bool {
+    std::fs::read_to_string(dir.join(LOCK)).is_ok_and(|t| t == text)
+}
 pub fn lock(dir: &Path, locked: bool) -> Result<()> {
     let path = dir.join(LOCK);
     if locked {
@@ -2759,15 +2812,19 @@ pub fn lock(dir: &Path, locked: bool) -> Result<()> {
 }
 /// Whether the mark is this store's, not one of a real backup.
 pub fn locks(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join(LOCK)).is_ok_and(|t| t == LOCK_TEXT)
+    marked(dir, LOCK_TEXT)
+}
+/// As `locks`, or the mark of 0.7.7: no backup either, and what becomes of it the start decides (`remove_earlier`).
+pub(crate) fn holds(dir: &Path) -> bool {
+    locks(dir) || marked(dir, EARLIER_TEXT)
 }
 
-/// What `yo.db` of this node holds (`Node::yo_state`).
+/// What `append.db` of this node holds (`Node::append_state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct YoState {
+pub struct AppendState {
     /// New rows go there. False: they go to `stray.db`, and what is left here follows them.
     pub on: bool,
-    /// Rows, and noted deletions, that only `yo.db` has.
+    /// Rows, and noted deletions, that only `append.db` has.
     pub rows: u64,
     pub deletions: u64,
     /// The file and its WAL. It gets no smaller before it goes: with the first start after its last row left.
@@ -2776,10 +2833,10 @@ pub struct YoState {
 
 #[path = "append_copy.rs"]
 mod copy;
-pub use copy::YoRows;
+pub use copy::AppendRows;
 #[path = "append_stand.rs"]
 mod stand;
-pub use stand::{Debt, Reader, Stand, YO_SLOTS};
+pub use stand::{APPEND_SLOTS, Debt, Reader, Stand};
 use stand::{HOLD, Log, Marks, Rec, Stands};
 pub(crate) use stand::{own, qualified};
 #[path = "append_old.rs"]

@@ -1,56 +1,33 @@
-//! The rows of `yo.db` in a copy of `stray.db`, made by another process while the node runs.
+//! The rows of `append.db` in a copy of `stray.db`, made by another process while the node runs.
 use super::*;
 
-/// `yo.db` as it was when this was opened, for an archive that any version can read: its rows are written into a copy of
-/// `stray.db`, where they look as if they had always been there.
+/// `append.db` as it was when this was opened, for an archive that any version can read: its rows are written into a
+/// copy of `stray.db`, where they look as if they had always been there.
 ///
-/// The order matters. Rows go from `yo.db` to `stray.db` only, never back. So `read` comes first, then `stray.db` is
-/// copied, then `into_copy`: a row that moves in between is in both and counted once. The other way round it would be in
-/// neither. Rows deleted in between are in the archive as they were at `read`; rows written after it may be missing.
+/// The order matters. Rows go from `append.db` to `stray.db` only, never back. So `read` comes first, then `stray.db`
+/// is copied, then `into_copy`: a row that moves in between is in both and counted once. The other way round it would
+/// be in neither. Rows deleted in between are in the archive as they were at `read`; rows written after it may be
+/// missing.
 ///
 /// ```no_run
 /// # fn main() -> std::io::Result<()> {
 /// # let (data, copy) = (std::path::Path::new("data"), rusqlite::Connection::open("copy/stray.db").unwrap());
-/// let yo = murmur::YoRows::read(data)?;
+/// let rows = murmur::AppendRows::read(data)?;
 /// // Now copy stray.db, and open the copy.
-/// let rows = yo.into_copy(&copy)?;
+/// let written = rows.into_copy(&copy)?;
 /// # Ok(()) }
 /// ```
 ///
 /// The rows stay in the file, in a read transaction, and are read one by one: they take no memory. Until this is dropped
-/// the WAL of `yo.db` cannot begin anew, so do not hold it longer than the copy takes. The archive needs
-/// neither `yo.db` nor its mark in the data dir (`yo_store_holds`).
-pub struct YoRows(Option<Connection>);
-impl YoRows {
-    /// The rows `yo.db` in `data_dir` has now; none without that file, or if it holds nothing any more. Reads only.
+/// the WAL of `append.db` cannot begin anew, so do not hold it longer than the copy takes. The archive needs
+/// neither `append.db` nor its mark in the data dir (`append_store_holds`).
+pub struct AppendRows(Option<Connection>);
+impl AppendRows {
+    /// The rows `append.db` in `data_dir` has now; none without that file, or if it holds nothing any more. Reads only.
+    /// Refused beside a file of 0.7.7 (`yo.db`) that holds rows: the archive would lack them.
     pub fn read(data_dir: &Path) -> Result<Self> {
-        let yo = &data_dir.join("yo.db");
-        if !yo.exists() {
-            return Ok(Self(None));
-        }
-        let db = Connection::open_with_flags(yo, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(err)?;
-        // What the WAL holds is the node's to bring in, not that of whoever closes last.
-        db.set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-            true,
-        )
-        .and_then(|_| db.execute_batch("PRAGMA busy_timeout=5000; BEGIN"))
-        .map_err(err)?;
-        // The first read is what the transaction sees from then on.
-        let known: i64 = db
-            .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE name IN ('segment','mark')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(err)?;
-        let void = known < 2
-            || db
-                .prepare("SELECT 1 FROM mark WHERE name=?")
-                .and_then(|mut s| s.exists([VOID]))
-                .map_err(err)?;
-        Ok(Self((!void).then_some(db)))
+        refuse_earlier(data_dir)?;
+        Ok(Self(reading(&data_dir.join("append.db"))?))
     }
     /// Writes every living row into `copy`, a copy of `stray.db` made since `read`, with its record and addresses, in one
     /// transaction. One whose id the copy has already, living or deleted, is left out. How many were written.
@@ -86,7 +63,7 @@ impl YoRows {
         // The last segment first: of a row that was just moved between two, that one counts.
         for n in &segments {
             let sql =
-                format!("SELECT seq,id,device,place,received_at,written,envelope FROM yo_{n}");
+                format!("SELECT seq,id,device,place,received_at,written,envelope FROM row_{n}");
             let mut rows = db.prepare(&sql).map_err(err)?;
             let mut rows = rows.query([]).map_err(err)?;
             while let Some(r) = rows.next().map_err(err)? {
@@ -107,8 +84,8 @@ impl YoRows {
                 }
                 let place = places
                     .get(&place)
-                    .ok_or_else(|| err(format!("yo.db: no place {place}")))?;
-                let yo = Yo {
+                    .ok_or_else(|| err(format!("append.db: no place {place}")))?;
+                let row = Waiting {
                     id,
                     device,
                     place: place.clone(),
@@ -116,17 +93,46 @@ impl YoRows {
                     written: at,
                     envelope,
                 };
-                written += u64::from(archive(&tx, &yo)?);
+                written += u64::from(archive(&tx, &row)?);
             }
         }
         tx.commit().map_err(err)?;
         Ok(written)
     }
 }
+/// The store in this file, in a transaction that reads. None: no such file, or one that ended (`Store::end_for_good`).
+pub(super) fn reading(path: &Path) -> Result<Option<Connection>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(err)?;
+    // What the WAL holds is the node's to bring in, not that of whoever closes last.
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .and_then(|_| db.execute_batch("PRAGMA busy_timeout=5000; BEGIN"))
+    .map_err(err)?;
+    // The first read is what the transaction sees from then on.
+    let known: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('segment','mark')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    let void = known < 2
+        || db
+            .prepare("SELECT 1 FROM mark WHERE name=?")
+            .and_then(|mut s| s.exists([VOID]))
+            .map_err(err)?;
+    Ok((!void).then_some(db))
+}
 /// The row as `Target::merge` stores it. False: the copy has its id.
-fn archive(tx: &Connection, yo: &Yo) -> Result<bool> {
-    let r = crate::stray::record(yo);
-    let id = name(yo.id);
+fn archive(tx: &Connection, row: &Waiting) -> Result<bool> {
+    let r = crate::stray::record(row);
+    let id = name(row.id);
     let known = tx
         .prepare_cached(
             "SELECT 1 FROM records WHERE id=?1 UNION ALL SELECT 1 FROM message WHERE id=?2",
@@ -153,11 +159,11 @@ fn archive(tx: &Connection, yo: &Yo) -> Result<bool> {
     .and_then(|mut s| {
         s.execute(params![
             id,
-            yo.place.from,
-            yo.place.to,
-            hex(&yo.device),
-            yo.received_at,
-            b64(&yo.envelope)
+            row.place.from,
+            row.place.to,
+            hex(&row.device),
+            row.received_at,
+            b64(&row.envelope)
         ])
     })
     .map_err(err)?;

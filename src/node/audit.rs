@@ -235,21 +235,21 @@ mod tests {
     async fn a_full_sweep_writes_nothing_for_rows_their_holders_have_and_refills_what_one_lost() {
         let (_dir, nodes) = mesh().await;
         fill(&nodes).await;
-        // Those of `stray.db` itself, and those of `yo.db`, which counts its own.
+        // Those of `stray.db` itself, and those of `append.db`, which counts its own.
         let db = attached(&nodes[0].0.cfg.node.data_dir).unwrap();
         db.execute_batch(
             "CREATE TABLE stray.queued(slot INTEGER);
             CREATE TRIGGER stray.note_queued AFTER INSERT ON spread BEGIN INSERT INTO queued VALUES(NEW.slot); END;",
         )
         .unwrap();
-        let of_yo = || {
+        let appended = || {
             let target = nodes[0].0.target.lock().unwrap();
-            target.yo_store().map_or(0, |yo| yo.queued())
+            target.append_store().map_or(0, |append| append.queued())
         };
-        let before = of_yo();
+        let before = appended();
         let queued = || {
             let sql = "SELECT count(*) FROM stray.queued";
-            db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap() as u64 + of_yo() - before
+            db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap() as u64 + appended() - before
         };
         sleep(EVERY * 2 + Duration::from_secs(4)).await;
         assert_eq!(queued(), 0);

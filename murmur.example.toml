@@ -4,7 +4,7 @@
 id       = "fra-1"                  # unique name in the mesh
 zone     = "eu"                     # where it stands; parity spreads over zones
 listen   = "0.0.0.0:7400"           # the one sync port, mutual TLS
-data_dir = "/var/lib/murmur"        # app.db, stray.db, local.db, Raft log
+data_dir = "/var/lib/murmur"        # app.db, stray.db (optional: append.db), local.db, Raft log
 key      = "node.key"               # own key (murmur node-key new), never copied
 # queries = 8                       # queries over stray rows working at once, own and answered ones apart;
 #                                   # default: twice the cores (a CPU quota counts), at least 8
@@ -30,6 +30,7 @@ schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, body TEXT)"  #
 parity.nodes = 3                    # at least 3 copies
 parity.share = 0.3                  # or 30 % of all nodes; the higher wins
 parity.zones = 2                    # in at least 2 zones
+# a table of short-lived rows can lie in append.db: the app says so (Config::append_store)
 
 [tables.news]                       # stray without parity: every node holds every record
 type = "stray"

@@ -15,8 +15,8 @@ use super::*;
 use crate::stray::{CopyAck, ParityCompletion, Placed, Record, RepairDelta, Row};
 use std::sync::atomic::AtomicI64;
 
-/// The slots of this store's records come after all of `stray.db`: `YO_SLOTS + seq`.
-pub const YO_SLOTS: i64 = 1 << 62;
+/// The slots of this store's records come after all of `stray.db`: `APPEND_SLOTS + seq`.
+pub const APPEND_SLOTS: i64 = 1 << 62;
 /// So long the writer works at most before a commit: with the commit's own writes it stays well below 20 ms.
 pub(super) const HOLD: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 7 });
 /// "Done" waits so long at most for a commit to go along with; looked at each second (`WriteThread`).
@@ -391,10 +391,14 @@ fn current(index: &mut Index, seqs: impl Iterator<Item = u64>) -> Vec<(u64, u32)
 }
 
 pub(super) fn slot(seq: u64) -> i64 {
-    if seq == 0 { 0 } else { YO_SLOTS + seq as i64 }
+    if seq == 0 {
+        0
+    } else {
+        APPEND_SLOTS + seq as i64
+    }
 }
 fn seq(slot: i64) -> u64 {
-    slot.saturating_sub(YO_SLOTS).max(0) as u64
+    slot.saturating_sub(APPEND_SLOTS).max(0) as u64
 }
 fn lane(n: u8) -> Lane {
     match n {

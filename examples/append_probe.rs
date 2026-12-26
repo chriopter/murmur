@@ -1,7 +1,8 @@
-//! Measures the store that only appends (`murmur::append`), beside the way of `stray.db`: `yo_probe queries DIR ROWS`,
-//! `fill DIR ROWS DEVICES`, `start DIR`, `churn DIR`, `owing DIR ROWS`, `holds DIR`, `accept today|new DIR RATE SECS`. As
-//! the init of a small VM it mounts /dev/vda and takes these from the kernel's command line (`do=accept,new,/d,10,60`).
-use murmur::append::{Op, Place, Store, WriteThread, Yo, old::*};
+//! Measures the store that only appends (`murmur::append`), beside the way of `stray.db`: `append_probe queries DIR
+//! ROWS`, `fill DIR ROWS DEVICES`, `start DIR`, `churn DIR`, `owing DIR ROWS`, `holds DIR`, `accept today|new DIR RATE
+//! SECS`. As the init of a small VM it mounts /dev/vda and takes these from the kernel's command line
+//! (`do=accept,new,/d,10,60`).
+use murmur::append::{Op, Place, Store, Waiting, WriteThread, old::*};
 use rusqlite::{Connection, types::Value};
 use std::{
     fs,
@@ -27,7 +28,7 @@ fn device(n: u64) -> [u8; 16] {
     d
 }
 /// Device 0 has `deep` of the rows, the others share the rest.
-fn yo(rnd: &mut Rnd, n: u64, devices: u64, deep: u64) -> Yo {
+fn waiting(rnd: &mut Rnd, n: u64, devices: u64, deep: u64) -> Waiting {
     let names = ["fra", "nrt", "ord"];
     let (from, to) = (rnd.next() % 3, rnd.next() % 3);
     let addr = |n: u64| format!("message\0{}", 7_123_456_789_012_345_678 + n);
@@ -43,7 +44,7 @@ fn yo(rnd: &mut Rnd, n: u64, devices: u64, deep: u64) -> Yo {
         .collect();
     // A first byte as an ordinary envelope has it.
     envelope[0] = 1;
-    Yo {
+    Waiting {
         id: 3_141_592_653_589_000_000 + n * 16384,
         device: device(if n < deep {
             0
@@ -82,8 +83,8 @@ fn fill(store: &Store, old: Option<&Old>, rows: u64, devices: u64, deep: u64) {
     let mut rnd = Rnd(88_172_645_463_325_252);
     let mut n = 0;
     while n < rows {
-        let some: Vec<Yo> = (n..(n + 500).min(rows))
-            .map(|n| yo(&mut rnd, n, devices, deep))
+        let some: Vec<Waiting> = (n..(n + 500).min(rows))
+            .map(|n| waiting(&mut rnd, n, devices, deep))
             .collect();
         n += some.len() as u64;
         if let Some(old) = old {
@@ -121,7 +122,7 @@ fn asked(predicate: &str, order: &str) -> String {
 fn queries(dir: &Path, rows: u64) {
     let (devices, deep) = (1600, 5000);
     let old = Old::open(dir);
-    let store = Store::open(&dir.join("yo.db")).unwrap();
+    let store = Store::open(&dir.join("append.db")).unwrap();
     if store.counts().0 == 0 {
         fill(&store, Some(&old), rows, devices, deep);
         checkpoint(&dir.join("stray.db"));
@@ -322,12 +323,12 @@ fn queries(dir: &Path, rows: u64) {
         let a = look(&was, there);
         let b = look(
             &is,
-            &format!("SELECT 1 WHERE yo_gone(?1) UNION ALL {there}"),
+            &format!("SELECT 1 WHERE append_gone(?1) UNION ALL {there}"),
         );
         println!("| which of 32 ids are deleted | {a:.0} | | {b:.0} |");
     }
     // Repair, which goes by slots and not by SQL.
-    let reader = Connection::open(dir.join("yo.db")).unwrap();
+    let reader = Connection::open(dir.join("append.db")).unwrap();
     let time = |f: &mut dyn FnMut()| {
         let mut times: Vec<f64> = (0..40)
             .map(|_| {
@@ -371,7 +372,7 @@ fn accept(way: &str, dir: &Path, rate: f64, secs: f64) {
         New(WriteThread, Store),
     }
     let mut rnd = Rnd(88_172_645_463_325_252);
-    let store = (way == "new").then(|| Store::open(&dir.join("yo.db")).unwrap());
+    let store = (way == "new").then(|| Store::open(&dir.join("append.db")).unwrap());
     let way_ = match &store {
         Some(store) => {
             drop(Old::open(dir));
@@ -394,7 +395,7 @@ fn accept(way: &str, dir: &Path, rate: f64, secs: f64) {
         None => {
             let today = Today::start(dir);
             for n in 0..5000 {
-                let y = yo(&mut rnd, n, 1600, 0);
+                let y = waiting(&mut rnd, n, 1600, 0);
                 today.ask(Op::Put(y)).recv().unwrap().unwrap();
             }
             Way::Today(today)
@@ -475,7 +476,7 @@ fn accept(way: &str, dir: &Path, rate: f64, secs: f64) {
             if left > 0. {
                 std::thread::sleep(Duration::from_secs_f64(left));
             }
-            let op = Op::Put(yo(&mut rnd, n, 1600, 0));
+            let op = Op::Put(waiting(&mut rnd, n, 1600, 0));
             let at = Instant::now();
             let reply = match &way_ {
                 Way::Today(t) => t.ask(op),
@@ -516,7 +517,7 @@ fn accept(way: &str, dir: &Path, rate: f64, secs: f64) {
 /// Ten times a tenth of all rows leaves and as many come: what the allocator keeps.
 fn churn(dir: &Path) {
     let from = Instant::now();
-    let store = Store::open(&dir.join("yo.db")).unwrap();
+    let store = Store::open(&dir.join("append.db")).unwrap();
     let rows = store.counts().0 as u64;
     println!(
         "RESULT {{\"what\": \"start\", \"rows\": {rows}, \"secs\": {:.2}, {}}}",
@@ -531,7 +532,9 @@ fn churn(dir: &Path) {
             let mut ops: Vec<Op> = (at..at + 500)
                 .map(|n| Op::Delete(3_141_592_653_589_000_000 + n * 16384, 1_798_000_000))
                 .collect();
-            ops.extend((rows + at..rows + at + 500).map(|n| Op::Put(yo(&mut rnd, n, 10_000, 0))));
+            ops.extend(
+                (rows + at..rows + at + 500).map(|n| Op::Put(waiting(&mut rnd, n, 10_000, 0))),
+            );
             store.commit(&ops, nothing).unwrap();
         }
         checkpoint(store.path());
@@ -578,7 +581,7 @@ fn churn(dir: &Path) {
 /// Rows as a mesh leaves them: two holders each, both have it, nobody is owed anything.
 fn owing(dir: &Path, rows: u64) {
     use murmur::append::Debt;
-    let store = Store::open(&dir.join("yo.db")).unwrap();
+    let store = Store::open(&dir.join("append.db")).unwrap();
     let nothing = |_| Ok(murmur::append::There::Nothing);
     let mut rnd = Rnd(88_172_645_463_325_252);
     let pairs = [(1u64, 2u64), (1, 3), (2, 3), (3, 4), (2, 4), (1, 4)];
@@ -594,7 +597,7 @@ fn owing(dir: &Path, rows: u64) {
                     parity,
                     dependencies,
                 };
-                (Op::Put(yo(&mut rnd, n, 10_000, 0)), debt)
+                (Op::Put(waiting(&mut rnd, n, 10_000, 0)), debt)
             })
             .collect();
         n += ops.len() as u64;
@@ -608,7 +611,7 @@ fn owing(dir: &Path, rows: u64) {
 /// The longest that each kind of work holds the writer, with its commits and without: over all rows, then deletions.
 fn holds(dir: &Path) {
     use murmur::append::Debt;
-    let store = Store::open(&dir.join("yo.db")).unwrap();
+    let store = Store::open(&dir.join("append.db")).unwrap();
     let (rows, given, ..) = store.counts();
     let rows = rows as u64;
     println!(
@@ -652,10 +655,10 @@ fn holds(dir: &Path) {
     };
     let mut slots: Vec<i64> = Vec::new();
     all("queue every row", &mut || {
-        let from = slots.last().copied().unwrap_or(0) % murmur::append::YO_SLOTS;
+        let from = slots.last().copied().unwrap_or(0) % murmur::append::APPEND_SLOTS;
         slots.clear();
         slots.extend(
-            (from + 1..=(from + 96).min(rows as i64)).map(|s| murmur::append::YO_SLOTS + s),
+            (from + 1..=(from + 96).min(rows as i64)).map(|s| murmur::append::APPEND_SLOTS + s),
         );
         store.queue_slots(&slots).unwrap();
         (from as u64) + 96 < rows
@@ -665,7 +668,7 @@ fn holds(dir: &Path) {
     all("pages of a lane, by a reader", &mut || {
         let (n, last) = reader.page(after, 512, Some(0)).unwrap();
         after = last;
-        n > 0 && after < murmur::append::YO_SLOTS + 100_000
+        n > 0 && after < murmur::append::APPEND_SLOTS + 100_000
     });
     after = 0;
     all("done with every row, one holder away", &mut || {
@@ -734,7 +737,7 @@ fn main() {
                 what,
                 at,
                 kind,
-                if std::env::var("YO_NOATIME").is_ok() {
+                if std::env::var("MURM_NOATIME").is_ok() {
                     rustix::mount::MountFlags::NOATIME
                 } else {
                     rustix::mount::MountFlags::empty()
@@ -763,7 +766,7 @@ fn main() {
         match a[..] {
             ["queries", dir, rows] => queries(Path::new(dir), n(rows)),
             ["fill", dir, rows, devices] => fill(
-                &Store::open(&Path::new(dir).join("yo.db")).unwrap(),
+                &Store::open(&Path::new(dir).join("append.db")).unwrap(),
                 None,
                 n(rows),
                 n(devices),
@@ -771,7 +774,7 @@ fn main() {
             ),
             ["start", dir] => {
                 let from = Instant::now();
-                let store = Store::open(&Path::new(dir).join("yo.db")).unwrap();
+                let store = Store::open(&Path::new(dir).join("append.db")).unwrap();
                 println!(
                     "RESULT {{\"what\": \"start\", \"counts\": \"{:?}\", \"secs\": {:.2}, {}}}",
                     store.counts(),

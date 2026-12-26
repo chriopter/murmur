@@ -252,10 +252,10 @@ pub(crate) struct Target {
     dir: PathBuf,
     events: Events,
     collected: std::cell::RefCell<Collected>,
-    /// The rows of the table that lies in `yo.db` (`open_yo`).
-    yo: Option<Both>,
+    /// The rows of the table that lies in `append.db` (`open_append`).
+    append: Option<Both>,
     /// Which deletions there may go (`expire_more`).
-    yo_expires: Option<i64>,
+    append_expires: Option<i64>,
     /// Rows only come from there: no event says so.
     quiet: std::cell::Cell<bool>,
 }
@@ -472,8 +472,8 @@ impl Target {
             tables: std::sync::Arc::new(tables),
             events,
             collected: Default::default(),
-            yo: None,
-            yo_expires: None,
+            append: None,
+            append_expires: None,
             quiet: false.into(),
         })
     }
@@ -536,11 +536,11 @@ impl Target {
             tables: self.tables.clone(),
             events: self.events.clone(),
             collected: Default::default(),
-            yo: match self.yo_store() {
+            append: match self.append_store() {
                 Some(store) => Some(Both::new(store.clone())?),
                 None => None,
             },
-            yo_expires: None,
+            append_expires: None,
             quiet: false.into(),
         })
     }
@@ -1423,8 +1423,8 @@ impl Target {
             move || (hook.lock().unwrap())()
         };
         self.db.commit_hook(hook.as_ref().map(one)).unwrap();
-        if let Some(yo) = self.yo_store() {
-            yo.set_commit_hook(hook.as_ref().map(one));
+        if let Some(append) = self.append_store() {
+            append.set_commit_hook(hook.as_ref().map(one));
         }
     }
 
@@ -1482,7 +1482,7 @@ impl Target {
         if r.row.blob.is_some() {
             return Err(err("inline files are unsupported"));
         }
-        self.not_of_yo(&r.row.id)?;
+        self.not_appended(&r.row.id)?;
         let named = named(&self.tables, &r.row.id);
         if let Some(unchecked) = compact {
             let (table, key, relation) = named.unwrap();
@@ -2132,19 +2132,19 @@ impl Target {
         live: &[u64],
         removals: &BTreeMap<u64, i64>,
     ) -> Result<()> {
-        self.yo_expires = None;
+        self.append_expires = None;
         if !self.note_members(members, live, removals)? {
             return Ok(());
         }
         let cutoff = now().saturating_sub(TOMBSTONE);
-        if self.yo.is_some() {
-            self.yo_expires = Some(self.yo_cutoff(cutoff)?);
+        if self.append.is_some() {
+            self.append_expires = Some(self.append_cutoff(cutoff)?);
         }
         if self.keeps_tombs() {
             return Ok(());
         }
-        // As in `discard_version`: gone for good before `yo.db` takes a row of the id.
-        let ours = self.yo.as_ref().is_some_and(|yo| yo.store.on()) && {
+        // As in `discard_version`: gone for good before `append.db` takes a row of the id.
+        let ours = self.append.as_ref().is_some_and(|append| append.store.on()) && {
             let table = crate::append::table_name();
             self.db
                 .prepare_cached("SELECT 1 FROM records WHERE deleted<? AND id>? AND id<? LIMIT 1")

@@ -70,7 +70,7 @@ impl Planner {
         let from = self.scan.unwrap_or(self.tail);
         self.scan = Some(Cursor {
             old: from.old.min(first.old),
-            yo: from.yo.min(first.yo),
+            append: from.append.min(first.append),
         });
     }
     fn stage(
@@ -279,7 +279,7 @@ impl Planner {
             if let Some((last, _)) = rows.last() {
                 at.pass(*last);
                 self.tail.old = self.tail.old.max(at.old);
-                self.tail.yo = self.tail.yo.max(at.yo);
+                self.tail.append = self.tail.append.max(at.append);
             }
             self.scan = (more && !rows.is_empty()).then_some(at);
             self.stage(node, rows, &live, &roster)?;
@@ -711,11 +711,16 @@ mod tests {
         }
     }
 
-    // Rows of `yo.db` lie behind any new one of `stray.db`: with one place for both the scan would pass over that one.
+    // Rows of `append.db` lie behind any new one of `stray.db`: with one place for both the scan would pass over that
+    // one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_scan_finds_what_came_to_stray_db_behind_the_rows_of_yo_db() {
-        use super::super::yo::{mesh, message};
-        let (_dir, nodes) = mesh(&[("l", crate::YoStore::On), ("a", crate::YoStore::Off)]).await;
+    async fn a_scan_finds_what_came_to_stray_db_behind_the_rows_of_append_db() {
+        use super::super::append_mesh::{mesh, message};
+        let (_dir, nodes) = mesh(&[
+            ("l", crate::AppendStore::On),
+            ("a", crate::AppendStore::Off),
+        ])
+        .await;
         let source = &nodes[0];
         let workers: Vec<_> = source.0.tasks.lock().unwrap().drain(2..5).collect();
         for job in workers {
@@ -731,7 +736,7 @@ mod tests {
             .unwrap();
         let mut planner = Planner::open(reader).unwrap();
         let mut seen = BTreeSet::new();
-        // `x` is none of `yo.db`.
+        // `x` is none of `append.db`.
         for id in ["1", "2", "x1", "3", "x2", "x3"] {
             let row = message(id);
             source.put_stray("message", row, &["l", "a"]).await.unwrap();
@@ -753,7 +758,7 @@ mod tests {
                 .unwrap();
             let new: Vec<_> = slots.difference(&seen).copied().collect();
             assert_eq!(new.len(), 1, "{id} was passed over");
-            assert_eq!(new[0] > YO_SLOTS, !id.starts_with('x'), "{id}");
+            assert_eq!(new[0] > APPEND_SLOTS, !id.starts_with('x'), "{id}");
             seen = slots;
         }
         for n in &nodes {

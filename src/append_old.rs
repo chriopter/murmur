@@ -62,7 +62,7 @@ impl Stray for Old {
             }
         }))
     }
-    fn put(&self, rows: &[(Yo, Stand)]) -> Result<()> {
+    fn put(&self, rows: &[(Waiting, Stand)]) -> Result<()> {
         self.0.synced(true)?;
         self.write_owing(rows.iter().map(|(y, s)| (record(y), owed(s))).collect())?;
         self.0.synced(false)
@@ -138,7 +138,7 @@ impl Today {
                 batch.extend(asked.try_iter().take(255));
                 let target = target.lock().unwrap();
                 let rows = batch.iter().map(|(op, _)| match op {
-                    Op::Put(yo) => record(yo),
+                    Op::Put(row) => record(row),
                     Op::Delete(id, at) => target.tomb(&(*id, *at).into()),
                     Op::Bury(tomb) => target.tomb(tomb),
                 });

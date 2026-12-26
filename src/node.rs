@@ -1,6 +1,6 @@
 use crate::{
     Config, Result,
-    append::YO_SLOTS,
+    append::APPEND_SLOTS,
     err, io_to_status, is_transport_error,
     mesh::{
         Link, Links, SeenMap,
@@ -48,12 +48,12 @@ mod health;
 mod tables;
 pub use tables::TableReport;
 #[cfg(test)]
+mod append_mesh;
+#[cfg(test)]
 mod roles;
 mod rpc;
 #[cfg(test)]
 mod upgrade;
-#[cfg(test)]
-mod yo;
 pub(crate) use detector::Suspicion;
 
 const POINT_PROBES: usize = 8;
@@ -243,7 +243,7 @@ struct Inner {
     relations: Arc<BTreeMap<String, crate::relation::Relation>>,
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     checkpoints: Mutex<Vec<crate::checkpoint::Checkpoint>>,
-    yo_copier: Mutex<Option<crate::append::Copier>>,
+    append_copier: Mutex<Option<crate::append::Copier>>,
     writes: tokio::sync::mpsc::Sender<Write>,
     parity_writes: tokio::sync::mpsc::Sender<ParityWrite>,
     parity_work: Arc<tokio::sync::Notify>,
@@ -329,14 +329,16 @@ impl Node {
         let tables = cfg.effective_tables();
         let collected = cfg.collected.clone();
         #[cfg(not(test))]
-        let yo = cfg.yo;
+        let append = cfg.append;
         #[cfg(test)]
-        let yo = crate::append::raw::state(&cfg);
+        let append = crate::append::raw::state(&cfg);
         let trust = crate::auth::Trust::of(&cfg)?;
         let founding = matches!(mode, Launch::Found);
         let (identity, store, mut target, (repair_queue, fresh_queue, repair_reader), checkpoints) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 std::fs::create_dir_all(&dir)?;
+                // Before anything there is opened: the version that reads it goes on with it as it is.
+                crate::append::refuse_earlier(&dir)?;
                 // Only the founder makes its key here; every other node's key is made on its machine before an
                 // operator authorizes it (murmur node-key new).
                 let identity = Arc::new(if founding {
@@ -362,7 +364,7 @@ impl Node {
                     target.forget_repair_state()?;
                 }
                 target.bind_legacy_nodes(&store.roster())?;
-                target.open_yo(&dir, yo)?;
+                target.open_append(&dir, append)?;
                 Connection::open(dir.join("local.db"))
                     .map_err(err)?
                     .execute_batch(
@@ -650,8 +652,8 @@ impl Node {
             .node
             .queries
             .map_or_else(crate::limit::default_queries, |n| n.get().into());
-        let yo_store = target.yo_store().cloned();
-        let yo_copier = match &yo_store {
+        let append_store = target.append_store().cloned();
+        let append_copier = match &append_store {
             Some(store) => Some(crate::append::Copier::start(store)?),
             None => None,
         };
@@ -666,7 +668,7 @@ impl Node {
         let writer_store = links.store.clone();
         let mut writer_stop = stop.subscribe();
         let runtime = tokio::runtime::Handle::current();
-        let mut tend = yo_store.is_some().then(Instant::now);
+        let mut tend = append_store.is_some().then(Instant::now);
         let writer = std::thread::Builder::new()
             .name("stray-writer".into())
             .spawn(move || {
@@ -761,7 +763,7 @@ impl Node {
                             tracing::error!(%e, "deleted rows stay in their tables until the next start");
                         }
                         collect = target.collect_due();
-                        // What `yo.db` needs besides (`Target::tend`), a step at a time: the writes go first.
+                        // What `append.db` needs besides (`Target::tend`), a step at a time: the writes go first.
                         let now = Instant::now();
                         if tend.is_some_and(|due| due <= now) {
                             let more = target.tend();
@@ -778,7 +780,7 @@ impl Node {
                         }
                     }
                 }
-                if let Err(e) = writer_target.lock().unwrap().flush_yo() {
+                if let Err(e) = writer_target.lock().unwrap().flush_append() {
                     tracing::warn!(%e, "copies noted since are checked again");
                 }
                 // None left lying for a version that may not know of them.
@@ -792,9 +794,9 @@ impl Node {
             query_readers: Arc::new(crate::query::Readers::new(
                 cfg.node.data_dir.join("stray.db"),
                 queries,
-                yo_store,
+                append_store,
             )),
-            yo_copier: Mutex::new(yo_copier),
+            append_copier: Mutex::new(append_copier),
             asking: crate::limit::Limit::new(queries),
             lookups: crate::limit::Limit::new(2),
             target_line: crate::limit::Limit::new(2),
@@ -1774,8 +1776,9 @@ impl Node {
                 .discard(&format!("{table}\0{id}"), None, true)
         })
     }
-    /// Of these ids of a stray table, those this node knows to be deleted, wherever its rows lie (`Config::yo_store`).
-    /// One it does not name may still be deleted elsewhere: the holders of a row know that, not every node.
+    /// Of these ids of a stray table, those this node knows to be deleted, wherever its rows lie
+    /// (`Config::append_store`). One it does not name may still be deleted elsewhere: the holders of a row know that,
+    /// not every node.
     pub fn deleted_here(&self, table: &str, ids: &[String]) -> Result<Vec<String>> {
         if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
             return Err(err("expected stray table"));
@@ -1790,20 +1793,21 @@ impl Node {
             Ok(deleted)
         })
     }
-    /// What `YoStore::Back` does at a start (`Config::yo_store`), while the node runs: once this returns, new rows go to
-    /// `stray.db`, and those in `yo.db` follow a few at a time. No deletion of the table expires until all are there; then
-    /// the data dir loses its mark (`yo_store_holds`), and the next start removes the file. It holds for this run: start
-    /// the node with `Back` or `Off` from then on. Again, or without `yo.db`, it changes nothing.
-    pub fn yo_store_back(&self) -> Result<()> {
+    /// What `AppendStore::Back` does at a start (`Config::append_store`), while the node runs: once this returns, new
+    /// rows go to `stray.db`, and those in `append.db` follow a few at a time. No deletion of the table expires until
+    /// all are there; then the data dir loses its mark (`append_store_holds`), and the next start removes the file. It
+    /// holds for this run: start the node with `Back` or `Off` from then on. Again, or without `append.db`, it changes
+    /// nothing.
+    pub fn append_store_back(&self) -> Result<()> {
         sync_io(|| {
-            self.0.target.lock().unwrap().yo_back();
+            self.0.target.lock().unwrap().append_back();
             Ok(())
         })
     }
-    /// What `yo.db` of this node holds. None: it has none, or all of it is in `stray.db` again. Cheap: from memory, and
-    /// the size of the file.
-    pub fn yo_state(&self) -> Option<crate::YoState> {
-        self.0.query_readers.yo_state()
+    /// What `append.db` of this node holds. None: it has none, or all of it is in `stray.db` again. Cheap: from memory,
+    /// and the size of the file.
+    pub fn append_state(&self) -> Option<crate::AppendState> {
+        self.0.query_readers.append_state()
     }
     async fn heartbeat(&self) {
         let mut timer = tokio::time::interval(HEARTBEAT_TICK);
@@ -2631,7 +2635,7 @@ impl Node {
         }
         let through = self.with_target(|t| t.last()).await?;
         let (scan, mut after) = self.with_target(|t| t.sweep_at()).await?;
-        let yo_grace = Arc::new(self.with_target(|t| Ok(t.yo_grace())).await?);
+        let append_grace = Arc::new(self.with_target(|t| Ok(t.append_grace())).await?);
         for peer in scans.into_iter().skip(scan) {
             while after.before(&through) {
                 let old = old.clone();
@@ -2639,7 +2643,7 @@ impl Node {
                 let node = self.clone();
                 let changed = changed.clone();
                 let grace = grace.clone();
-                let yo_grace = yo_grace.clone();
+                let append_grace = append_grace.clone();
                 let next = self
                     .parity_write(move |t| {
                         let compare =
@@ -2649,8 +2653,8 @@ impl Node {
                                     eligible.extend(
                                         g.iter()
                                             .filter(|(id, (_, through))| {
-                                                let ours = yo_grace.get(id).copied();
-                                                slot <= if slot > YO_SLOTS {
+                                                let ours = append_grace.get(id).copied();
+                                                slot <= if slot > APPEND_SLOTS {
                                                     ours.unwrap_or(0)
                                                 } else {
                                                     *through
@@ -3111,7 +3115,7 @@ impl Node {
             .relations
             .get(table)
             .is_some_and(|r| r.collected.is_some())
-            // Read with those of `yo.db`, without deleted ones.
+            // Read with those of `append.db`, without deleted ones.
             && !self.0.query_readers.both(table)
     }
 
@@ -3569,7 +3573,7 @@ impl Node {
             })));
         }
         let id = format!("{table}\0{id}");
-        // This way round: a deletion goes from `yo.db` to `stray.db` only.
+        // This way round: a deletion goes from `append.db` to `stray.db` only.
         let tomb = self.0.query_readers.gone(&id)
             || db
                 .prepare_cached("SELECT 1 FROM records WHERE id=? AND deleted IS NOT NULL")
@@ -4289,7 +4293,7 @@ impl Node {
             tracing::warn!(%e, "marks of other members not saved");
         }
         let checkpoints = std::mem::take(&mut *self.0.checkpoints.lock().unwrap());
-        let copier = self.0.yo_copier.lock().unwrap().take();
+        let copier = self.0.append_copier.lock().unwrap().take();
         let writer = self.0.writer.lock().unwrap().take();
         tokio::task::spawn_blocking(move || {
             if let Some(writer) = writer {
@@ -4384,7 +4388,7 @@ fn attached(dir: &Path) -> Result<Connection> {
     Ok(c)
 }
 
-/// How often the stray writer looks what `yo.db` needs, and its shortest pause between two steps of it.
+/// How often the stray writer looks what `append.db` needs, and its shortest pause between two steps of it.
 const TEND_EVERY: Duration = Duration::from_secs(1);
 const TEND_PAUSE: Duration = Duration::from_millis(5);
 

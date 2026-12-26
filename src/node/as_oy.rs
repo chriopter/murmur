@@ -49,10 +49,10 @@ pub(super) async fn mesh(zones: [&str; 3]) -> (tempfile::TempDir, Vec<Node>) {
         cfg.node.id = name.into();
         cfg.node.zone = zone.into();
         cfg.node.data_dir = dir.path().join(name);
-        // `MURM_OY_YO`: `message` in `yo.db`, on every node (`on`) or on all but the first (`mixed`).
-        let yo = std::env::var("MURM_OY_YO").ok();
-        if yo.is_some_and(|yo| yo == "on" || (yo == "mixed" && !nodes.is_empty())) {
-            cfg.yo_store("message", crate::YoStore::On).unwrap();
+        // `MURM_OY_APPEND`: `message` in `append.db`, on every node (`on`) or on all but the first (`mixed`).
+        let way = std::env::var("MURM_OY_APPEND").ok();
+        if way.is_some_and(|way| way == "on" || (way == "mixed" && !nodes.is_empty())) {
+            cfg.append_store("message", crate::AppendStore::On).unwrap();
         }
         let node = match nodes.first() {
             None => Node::found(cfg).await,

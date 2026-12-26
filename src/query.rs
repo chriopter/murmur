@@ -32,14 +32,14 @@ pub(crate) struct Readers {
     longest: Duration,
     idle: Mutex<Vec<Connection>>,
     points: thread_local::ThreadLocal<Connection>,
-    /// `yo.db`, whose rows are read with those of `stray.db` as one table.
-    yo: Option<Store>,
+    /// `append.db`, whose rows are read with those of `stray.db` as one table.
+    append: Option<Store>,
 }
 
 impl Readers {
     /// `queries`: how many are answered at once, how many long answers are on their way at once, and how many idle
     /// connections stay open.
-    pub fn new(path: PathBuf, queries: usize, yo: Option<Store>) -> Self {
+    pub fn new(path: PathBuf, queries: usize, append: Option<Store>) -> Self {
         Self {
             path,
             keep: queries,
@@ -49,7 +49,7 @@ impl Readers {
             longest: LONGEST,
             idle: Mutex::default(),
             points: Default::default(),
-            yo,
+            append,
         }
     }
 
@@ -63,33 +63,35 @@ impl Readers {
         self.attach(&db)?;
         Ok(db)
     }
-    /// The rows of both stores as one table in `db`, if there is `yo.db`.
+    /// The rows of both stores as one table in `db`, if there is `append.db`.
     pub fn attach(&self, db: &Connection) -> Result<()> {
-        self.yo
+        self.append
             .as_ref()
-            .map_or(Ok(()), |yo| yo.attach(db, &self.path))
+            .map_or(Ok(()), |append| append.attach(db, &self.path))
     }
     #[cfg(test)]
     pub fn attach_all(&self, db: &Connection) -> Result<()> {
-        match self.yo.as_ref().filter(|_| append::raw::on()) {
-            Some(yo) => append::raw::attach_all(db, yo, &self.path),
+        match self.append.as_ref().filter(|_| append::raw::on()) {
+            Some(append) => append::raw::attach_all(db, append, &self.path),
             None => Ok(()),
         }
     }
     /// Whether the table is read from both stores.
     pub fn both(&self, table: &str) -> bool {
-        self.yo.is_some() && table == append::table_name()
+        self.append.is_some() && table == append::table_name()
     }
-    /// Whether `yo.db` knows the row to be deleted.
+    /// Whether `append.db` knows the row to be deleted.
     pub fn gone(&self, id: &str) -> bool {
-        let yo = self.yo.as_ref();
-        yo.zip(append::own(id)).is_some_and(|(yo, id)| yo.gone(id))
+        let append = self.append.as_ref();
+        append
+            .zip(append::own(id))
+            .is_some_and(|(append, id)| append.gone(id))
     }
-    pub fn yo_state(&self) -> Option<append::YoState> {
-        self.yo.as_ref()?.state()
+    pub fn append_state(&self) -> Option<append::AppendState> {
+        self.append.as_ref()?.state()
     }
     pub fn deleted_ids(&self, ids: &[String]) -> Result<Vec<String>> {
-        // All of these first: a deletion goes from `yo.db` to `stray.db` only.
+        // All of these first: a deletion goes from `append.db` to `stray.db` only.
         let ours: Vec<bool> = ids.iter().map(|id| self.gone(id)).collect();
         let mut deleted = self.snapshot(|db| deleted_ids(db, ids))?;
         let known: std::collections::BTreeSet<_> = deleted.iter().cloned().collect();
@@ -100,18 +102,18 @@ impl Readers {
         deleted.extend(ours.map(|(id, _)| id.clone()));
         Ok(deleted)
     }
-    /// One state for all statements until `end`; of `yo.db` too.
+    /// One state for all statements until `end`; of `append.db` too.
     fn begin(&self, db: &Connection) -> Result<()> {
-        let hold = if self.yo.is_some() {
-            "BEGIN; SELECT yo_hold()"
+        let hold = if self.append.is_some() {
+            "BEGIN; SELECT append_hold()"
         } else {
             "BEGIN"
         };
         db.execute_batch(hold).map_err(err)
     }
     fn end(&self, db: &Connection) -> Result<()> {
-        let let_go = if self.yo.is_some() {
-            "SELECT yo_let_go(); COMMIT"
+        let let_go = if self.append.is_some() {
+            "SELECT append_let_go(); COMMIT"
         } else {
             "COMMIT"
         };
