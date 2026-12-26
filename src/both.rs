@@ -47,6 +47,8 @@ pub(crate) struct Both {
     reader: append::Reader,
     /// What went wrong last in `Target::tend`, told once.
     told: std::cell::RefCell<String>,
+    /// Rows went to `stray.db` since `Target::moved` was asked.
+    moved: std::cell::Cell<bool>,
     /// Called between two steps.
     #[cfg(test)]
     hook: std::cell::RefCell<Option<Hook>>,
@@ -59,6 +61,7 @@ impl Both {
             reader: store.reader()?,
             store,
             told: Default::default(),
+            moved: Default::default(),
             #[cfg(test)]
             hook: Default::default(),
         })
@@ -657,7 +660,9 @@ impl Target {
         if yo.store.on() || yo.store.void() || self.draining || self.pending_sweep()?.is_some() {
             return Ok(false);
         }
-        if yo.store.withdraw(self, STEP, &mut |s| yo.at(s))? {
+        let step = yo.store.withdraw(self, STEP, &mut |s| yo.at(s));
+        yo.moved.set(!matches!(step, Ok(false)));
+        if step? {
             return Ok(true);
         }
         if yo.store.is_empty() {
@@ -669,6 +674,10 @@ impl Target {
             tracing::info!("yo.db is empty: its rows are in stray.db again");
         }
         Ok(false)
+    }
+    /// Whether rows went to `stray.db` since this was asked: copies they owe wait there now, in either lane.
+    pub fn moved(&self) -> bool {
+        self.yo.as_ref().is_some_and(|yo| yo.moved.take())
     }
     /// What still waits for a commit to go along with, at a stop.
     pub fn flush_yo(&self) -> Result<()> {

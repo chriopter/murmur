@@ -2479,15 +2479,21 @@ unsafe impl VTabCursor for YoCursor<'_> {
         }
         (self.plan, self.before) = (plan, i64::MAX);
         (self.here, self.there) = Default::default();
+        // In a join SQLite asks again without a step to the end: this is another row.
+        self.encoded.borrow_mut().clear();
         self.next = Some((0, 0));
         self.after = self.view.both.then(String::new);
         match plan {
             BY_ID | BY_DEVICE => {
-                let Some(text) = args.get::<Option<String>>(0).ok().flatten() else {
-                    (self.next, self.after) = (None, None);
-                    return Ok(());
+                // SQLite compares a number with a column of text as text, but hands it over as it is.
+                self.text = match args.get::<rusqlite::types::Value>(0)? {
+                    rusqlite::types::Value::Text(text) => text,
+                    rusqlite::types::Value::Integer(n) => n.to_string(),
+                    _ => {
+                        (self.next, self.after) = (None, None);
+                        return Ok(());
+                    }
                 };
-                self.text = text;
             }
             // Other than a number: SQLite checks it itself.
             BEFORE => self.before = args.get(0).unwrap_or(i64::MAX),

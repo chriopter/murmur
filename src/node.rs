@@ -765,6 +765,10 @@ impl Node {
                         let now = Instant::now();
                         if tend.is_some_and(|due| due <= now) {
                             let more = target.tend();
+                            if target.moved() && !target.single_member {
+                                committed.notify_one();
+                                repair_committed.notify_one();
+                            }
                             let pause = if more {
                                 now.elapsed().max(TEND_PAUSE)
                             } else {

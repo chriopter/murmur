@@ -106,6 +106,44 @@ async fn reach(nodes: &[Node]) {
     .expect("not all in reach");
 }
 
+/// A node whose writer the test has stopped in the middle of a step (`copied`), until it lets it go on (`go_on`).
+#[derive(Clone)]
+struct Parked {
+    id: u64,
+    copied: Arc<std::sync::Mutex<Option<&'static str>>>,
+    go_on: Arc<AtomicBool>,
+}
+impl Parked {
+    fn holds(&self, node: &Node) -> bool {
+        node.id() == self.id && self.copied.lock().unwrap().is_some() && !self.go_on.load(SeqCst)
+    }
+}
+/// How long a write or delete may take. Through another node than the parked one it may first ask that one, for as long as a
+/// call may take (`mesh::CALL_DEADLINE`), and twice.
+const PARKED: Duration = Duration::from_secs(10);
+const OTHERS: Duration = Duration::from_secs(45);
+/// `None`: no answer, and it went through the parked node while that was held. Any other without an answer: `Err`.
+async fn answered<T>(
+    node: &Node,
+    parked: Option<&Parked>,
+    what: impl Future<Output = T>,
+) -> std::result::Result<Option<T>, String> {
+    let mut what = std::pin::pin!(what);
+    let begun = Instant::now();
+    loop {
+        if let Ok(done) = timeout(Duration::from_millis(500), what.as_mut()).await {
+            return Ok(Some(done));
+        }
+        if begun.elapsed() >= PARKED && parked.is_some_and(|p| p.holds(node)) {
+            return Ok(None);
+        }
+        if begun.elapsed() >= OTHERS {
+            let at = &node.0.peer.name;
+            return Err(format!("no answer through {at} in {:?}", begun.elapsed()));
+        }
+    }
+}
+
 /// What has to be: confirmed rows and confirmed deletions. The outcome of the others is open.
 #[derive(Default)]
 struct Wanted {
@@ -119,6 +157,11 @@ struct Wanted {
     homes: BTreeMap<String, (String, String)>,
     next: u64,
     seed: u64,
+    parked: Option<Parked>,
+    /// Writes and deletes that got no answer because their node was parked.
+    ran_out: [usize; 2],
+    /// Such deletes of confirmed rows: asked again once the node is back, and then they have to hold.
+    ask_again: Vec<String>,
     /// Where the mesh lies: its history (`stray::testing::trace`).
     root: PathBuf,
 }
@@ -184,9 +227,11 @@ impl Wanted {
                         }
                     };
                     let (root, row) = (self.root.clone(), self.row(&id));
+                    let parked = self.parked.clone();
                     tokio::spawn(async move {
                         let names: Vec<&str> = homes.iter().map(String::as_str).collect();
-                        let done = node.put_stray("message", row, &names).await;
+                        let put = node.put_stray("message", row, &names);
+                        let done = answered(&node, parked.as_ref(), put).await;
                         trace(&root, &format!("message\0{id}"), || {
                             let via = &node.0.peer.name;
                             format!("WRITTEN through {via} for {homes:?}: {done:?}")
@@ -200,6 +245,14 @@ impl Wanted {
             }
             for task in tasks {
                 let (id, done) = task.await.unwrap();
+                let done = match done {
+                    Ok(Some(done)) => done,
+                    Ok(None) => {
+                        self.ran_out[0] += 1;
+                        Err(crate::timed_out("parked"))
+                    }
+                    Err(e) => panic!("written: {e}\n{}", self.path_of(&id, nodes)),
+                };
                 if self.gone.contains(&id) || self.live.contains(&id) {
                     continue;
                 }
@@ -224,16 +277,43 @@ impl Wanted {
                     }
                     None => vec![],
                 };
-                let done = node.delete_stray_on("message", &id, &hints).await;
+                let delete = node.delete_stray_on("message", &id, &hints);
+                let done = answered(node, self.parked.as_ref(), delete).await;
                 trace(&self.root, &format!("message\0{id}"), || {
                     format!("DELETED through {}: {done:?}", node.0.peer.name)
                 });
                 self.live.remove(&id);
                 match done {
-                    Ok(()) => self.gone.insert(id),
-                    Err(_) => self.open.insert(id),
+                    Ok(Some(Ok(()))) => self.gone.insert(id),
+                    Ok(Some(Err(_))) => self.open.insert(id),
+                    Ok(None) => {
+                        self.ran_out[1] += 1;
+                        self.ask_again.push(id);
+                        continue;
+                    }
+                    Err(e) => panic!("deleted: {e}\n{}", self.path_of(&id, nodes)),
                 };
             }
+        }
+    }
+    /// The deletes that ran out, once their node is back: now they have to go through, and hold.
+    async fn delete_again(&mut self, nodes: &[&Node]) {
+        let end = Instant::now() + Duration::from_secs(30);
+        for id in std::mem::take(&mut self.ask_again) {
+            loop {
+                let done = answered(nodes[0], None, nodes[0].delete_stray("message", &id)).await;
+                trace(&self.root, &format!("message\0{id}"), || {
+                    format!("DELETED again through {}: {done:?}", nodes[0].0.peer.name)
+                });
+                if matches!(done, Ok(Some(Ok(())))) {
+                    break;
+                }
+                if done.is_err() || Instant::now() >= end {
+                    panic!("deleted again: {done:?}\n{}", self.path_of(&id, nodes));
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            self.gone.insert(id);
         }
     }
     /// The row as it was written.
@@ -271,19 +351,22 @@ impl Wanted {
             let value = format!(
                 r#"{{"from_node":"l","to_node":"a","device":"{device:032x}","received_at":{k},"least":1,"body":"{device}","part":"{id}"}}"#
             );
+            let parked = self.parked.clone();
             puts.push(tokio::spawn(async move {
                 let row = Row {
                     id: id.clone(),
                     value,
                     blob: None,
                 };
-                let done = node.put_stray("group_message", row, &[]).await;
-                (id, done.is_ok())
+                let put = node.put_stray("group_message", row, &[]);
+                (id, answered(&node, parked.as_ref(), put).await)
             }));
         }
         for put in puts {
             let (id, done) = put.await.unwrap();
-            if done && !self.others_gone.contains(&id) {
+            let done = done.unwrap_or_else(|e| panic!("{id} beside, written: {e}"));
+            self.ran_out[0] += usize::from(done.is_none());
+            if done.is_some_and(|d| d.is_ok()) && !self.others_gone.contains(&id) {
                 self.others.insert(id);
             }
         }
@@ -293,7 +376,11 @@ impl Wanted {
             };
             let node = nodes[self.below(nodes.len())];
             self.others.remove(&id);
-            if node.delete_stray("group_message", &id).await.is_ok() {
+            let delete = node.delete_stray("group_message", &id);
+            let done = answered(node, self.parked.as_ref(), delete).await;
+            let done = done.unwrap_or_else(|e| panic!("{id} beside, deleted: {e}"));
+            self.ran_out[1] += usize::from(done.is_none());
+            if done.is_some_and(|d| d.is_ok()) {
                 self.others_gone.insert(id);
             }
         }
@@ -321,8 +408,12 @@ impl Wanted {
         }
         drop(traces);
         for n in nodes {
-            let t = n.0.target.lock().unwrap();
             write!(out, "\nnow at {}: ", n.0.peer.name).unwrap();
+            if self.parked.as_ref().is_some_and(|p| p.holds(n)) {
+                write!(out, "its writer is stopped").unwrap();
+                continue;
+            }
+            let t = n.0.target.lock().unwrap();
             let Some(r) = t.lookup(&key).unwrap() else {
                 write!(out, "nothing").unwrap();
                 continue;
@@ -435,7 +526,7 @@ impl Wanted {
         all
     }
     /// Until each confirmed row is at two of the nodes, and no deleted one anywhere. Twice or changed: at once an error.
-    async fn holds(&self, nodes: &[&Node], what: &str) {
+    async fn copied(&self, nodes: &[&Node], what: &str) -> Instant {
         let wait = std::env::var("MURM_TEST_WAIT").map_or(60, |s| s.parse().unwrap());
         let end = Instant::now() + Duration::from_secs(wait);
         loop {
@@ -455,7 +546,7 @@ impl Wanted {
                 .filter(|id| copies.contains_key(*id))
                 .collect();
             if lost.is_empty() && back.is_empty() {
-                break;
+                return end;
             }
             if Instant::now() >= end {
                 Self::halves(nodes);
@@ -473,6 +564,10 @@ impl Wanted {
             );
             sleep(Duration::from_millis(100)).await;
         }
+    }
+    /// And every node says so, in answers from all members.
+    async fn holds(&self, nodes: &[&Node], what: &str) {
+        let end = self.copied(nodes, what).await;
         for n in nodes {
             // A member just back may not be reached yet: the page says so.
             let found = loop {
@@ -601,7 +696,12 @@ async fn nodes_with_and_without_yo_db_keep_one_table() {
     );
     left.unwrap().unwrap();
     wanted
-        .holds(&nodes.iter().collect::<Vec<_>>(), "z left")
+        .copied(&nodes.iter().collect::<Vec<_>>(), "z left")
+        .await;
+    // Until it is removed it stays a member that does not answer: no answer is from all of them.
+    nodes[0].remove("z").await.unwrap();
+    wanted
+        .holds(&nodes.iter().collect::<Vec<_>>(), "z removed")
         .await;
     // Removed while it is away: the others make up for it.
     let c = nodes.pop().unwrap();
@@ -742,6 +842,11 @@ async fn a_node_killed_at_any_step_comes_back_to_the_same_rows() {
             .unwrap();
         if has {
             let everyone: Vec<Node> = nodes.clone();
+            wanted.parked = Some(Parked {
+                id: b.id(),
+                copied: copied.clone(),
+                go_on: go_on.clone(),
+            });
             // One whose rows are all back takes fewer steps than that: it stops as any other.
             for _ in 0..20 {
                 if copied.lock().unwrap().is_some() {
@@ -760,9 +865,14 @@ async fn a_node_killed_at_any_step_comes_back_to_the_same_rows() {
         // What was under way when the links went.
         sleep(Duration::from_millis(300)).await;
         go_on.store(true, SeqCst);
+        wanted.parked = None;
         let cfg = again(&b, state);
         b.stop().await.unwrap();
         nodes.pop();
+        // The others keep the link they had to it, cut or not, when it comes back soon.
+        for other in &nodes {
+            cut(other, &b, 0);
+        }
         drop(b);
         if has {
             for file in ["stray.db", "yo.db"] {
@@ -782,6 +892,7 @@ async fn a_node_killed_at_any_step_comes_back_to_the_same_rows() {
         starts += 1;
         trace(dir.path(), "", || format!("b is back from {steps:?}"));
         reach(&nodes).await;
+        wanted.delete_again(&nodes.iter().collect::<Vec<_>>()).await;
         let what = format!("killed at {steps:?}, back as {state:?}");
         wanted.holds(&nodes.iter().collect::<Vec<_>>(), &what).await;
     }
@@ -792,10 +903,12 @@ async fn a_node_killed_at_any_step_comes_back_to_the_same_rows() {
         .map(|s| s.1)
         .sum();
     eprintln!(
-        "COMPLETE: {starts} starts, {kills} of them after a kill, at {steps:?}; {} rows and {} deletions held, {} unconfirmed",
+        "COMPLETE: {starts} starts, {kills} of them after a kill, at {steps:?}; {} rows and {} deletions held, {} unconfirmed; {} writes and {} deletes through the stopped node ran out",
         wanted.live.len(),
         wanted.gone.len(),
-        wanted.open.len()
+        wanted.open.len(),
+        wanted.ran_out[0],
+        wanted.ran_out[1]
     );
     assert!(kills > 0);
     for n in &nodes {

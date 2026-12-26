@@ -637,6 +637,7 @@ fn rows_go_back_only_while_nobody_goes_through_them() {
     t.start_sweep(b"plan").unwrap();
     t.tend();
     assert_eq!((here(&t), t.there(1).unwrap()), (6, There::Nothing));
+    assert!(!t.moved());
     t.save_repair_view(b"view").unwrap();
     t.draining = true;
     t.tend();
@@ -644,6 +645,12 @@ fn rows_go_back_only_while_nobody_goes_through_them() {
     t.draining = false;
     t.tend();
     assert_eq!(t.there(1).unwrap(), There::Row);
+    // The lanes are told of what is owed for them there: once each time.
+    assert!(t.moved() && !t.moved());
+    while t.tend() {}
+    t.moved();
+    t.tend();
+    assert!(!t.moved());
 }
 
 /// A commit of `yo.db` that fails: refused, nothing of it stays, and the next one works. What goes to `stray.db` is
@@ -1653,4 +1660,38 @@ fn the_way_back_begins_while_the_node_runs() {
     let t = open(dir.path(), YoStore::Off);
     assert!(t.yo_store().is_none() && !dir.path().join("yo.db").exists());
     assert_eq!(seen(&t, dir.path()), rows);
+}
+
+/// One statement that asks for several ids, each by itself and only for its first row: SQLite asks the same cursor again
+/// without a step to the end. Each gets its own envelope.
+#[test]
+fn each_id_of_a_join_has_its_own_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open(dir.path(), YoStore::On);
+    stored(&t, (1..=9).map(|n| row(n, n)).collect());
+    let path = dir.path().join("stray.db");
+    let db = Connection::open(&path).unwrap();
+    t.yo_store().unwrap().attach(&db, &path).unwrap();
+    let wanted: Vec<String> = (1..=9u64)
+        .map(|n| append::b64(&n.to_le_bytes()[..1 + n as usize % 8]))
+        .collect();
+    for sql in [
+        "SELECT (SELECT envelope FROM message WHERE id=w.value LIMIT 1) FROM json_each(?1) w",
+        "SELECT m.envelope FROM json_each(?1) w CROSS JOIN message m ON m.id=w.value",
+        "SELECT envelope FROM message WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+        "SELECT w.value FROM json_each(?2) w WHERE EXISTS (SELECT 1 FROM message m WHERE m.id=w.key+1 AND m.envelope=w.value)",
+    ] {
+        let ids = serde_json::json!((1..=9).map(|n| n.to_string()).collect::<Vec<_>>());
+        let mut s = db.prepare(sql).unwrap();
+        let envelopes = serde_json::json!(wanted).to_string();
+        let text = |r: &rusqlite::Row| r.get(0);
+        let found: Vec<String> = match sql.contains("?2") {
+            true => s.query_map([ids.to_string(), envelopes], text),
+            false => s.query_map([ids.to_string()], text),
+        }
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+        assert_eq!(found, wanted, "{sql}");
+    }
 }
