@@ -7,9 +7,11 @@
 <i>A murmuration is a flock of starlings moving as one.</i>
 </p>
 
+<p align="center">Used by <a href="https://github.com/chriopter/Oy">Oy</a> and <a href="https://github.com/YoAgain/yo">Yo</a></p>
+
 ## Why?
 
-I needed a distributed SQLite for the messenger Yo. Messages should go straight through an edge node in the region of sender and recipient. A database that agrees on every write first would add a round trip across the mesh to each message, and every node would store everything. Murmur agrees only where it must, on unique names, and keeps each message on a few nodes set by parity, so every new node adds capacity.
+I needed a distributed SQLite for the messenger [Yo](https://github.com/YoAgain/yo). Messages should go straight through an edge node in the region of sender and recipient. A database that agrees on every write first would add a round trip across the mesh to each message, and every node would store everything. Murmur agrees only where it must, on unique names, and keeps each message on a few nodes set by parity, so every new node adds capacity.
 
 ## Modes per table
 
